@@ -1,4 +1,5 @@
 const fs = require('fs');
+const fsp = require('fs/promises');
 const path = require('path');
 const {
   Client,
@@ -23,6 +24,7 @@ const SUPPORT_ROLE_ID = '1578785303471198359';
 const CENSORSHIP_ROLE_ID = '1576023829803696201';
 
 const POINTS_FILE = path.join(__dirname, 'points.json');
+const TICKETS_FILE = path.join(__dirname, 'tickets.json');
 const BANNER_FILE = path.join(__dirname, 'banner.jpg');
 
 if (!TOKEN || !CLIENT_ID) {
@@ -34,28 +36,48 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
-const ticketMeta = new Map();
+// كاش في الذاكرة للسرعة + حفظ على القرص
+let pointsCache = {};
+let ticketsCache = {};
+let bannerBuffer = null;
+const categoryCache = new Map();
+const busyInteractions = new Set();
 
-function loadPoints() {
+function loadJsonSync(filePath, fallback = {}) {
   try {
-    if (!fs.existsSync(POINTS_FILE)) {
-      fs.writeFileSync(POINTS_FILE, '{}', 'utf8');
-      return {};
+    if (!fs.existsSync(filePath)) {
+      fs.writeFileSync(filePath, JSON.stringify(fallback, null, 2), 'utf8');
+      return { ...fallback };
     }
-    const raw = fs.readFileSync(POINTS_FILE, 'utf8').trim();
-    return raw ? JSON.parse(raw) : {};
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    return raw ? JSON.parse(raw) : { ...fallback };
   } catch {
-    return {};
+    return { ...fallback };
   }
 }
 
-function savePoints(data) {
-  fs.writeFileSync(POINTS_FILE, JSON.stringify(data, null, 2), 'utf8');
+let writeQueue = Promise.resolve();
+function saveJsonAsync(filePath, data) {
+  const payload = JSON.stringify(data, null, 2);
+  writeQueue = writeQueue
+    .then(() => fsp.writeFile(filePath, payload, 'utf8'))
+    .catch((err) => console.error(`Failed saving ${path.basename(filePath)}:`, err));
+  return writeQueue;
+}
+
+function loadBanner() {
+  try {
+    if (fs.existsSync(BANNER_FILE)) {
+      bannerBuffer = fs.readFileSync(BANNER_FILE);
+    }
+  } catch (err) {
+    console.error('Failed loading banner.jpg:', err);
+  }
 }
 
 function getBannerAttachment() {
-  if (!fs.existsSync(BANNER_FILE)) return null;
-  return new AttachmentBuilder(BANNER_FILE, { name: 'banner.jpg' });
+  if (!bannerBuffer) return null;
+  return new AttachmentBuilder(bannerBuffer, { name: 'banner.jpg' });
 }
 
 function buildBannerEmbed(title, description, color = 0x2b82d9) {
@@ -63,17 +85,46 @@ function buildBannerEmbed(title, description, color = 0x2b82d9) {
     .setTitle(title)
     .setDescription(description)
     .setColor(color);
-  if (fs.existsSync(BANNER_FILE)) {
+  if (bannerBuffer) {
     embed.setImage('attachment://banner.jpg');
   }
   return embed;
 }
 
+function isUpperStaff(member) {
+  if (!member) return false;
+  if (member.permissions?.has(PermissionFlagsBits.Administrator)) return true;
+  if (STAFF_ROLE_ID && member.roles?.cache?.has(STAFF_ROLE_ID)) return true;
+  return false;
+}
+
+function canClaimType(member, type) {
+  if (!member) return false;
+  if (type === 'partnership') return isUpperStaff(member);
+  if (type === 'support') {
+    return isUpperStaff(member) || member.roles?.cache?.has(SUPPORT_ROLE_ID);
+  }
+  if (type === 'censorship') {
+    return isUpperStaff(member) || member.roles?.cache?.has(CENSORSHIP_ROLE_ID);
+  }
+  return false;
+}
+
 async function getOrCreateCategory(guild, name, type) {
+  const cacheKey = `${guild.id}:${name}`;
+  const cachedId = categoryCache.get(cacheKey);
+  if (cachedId) {
+    const cached = guild.channels.cache.get(cachedId);
+    if (cached) return cached;
+  }
+
   const existing = guild.channels.cache.find(
     (ch) => ch.type === ChannelType.GuildCategory && ch.name === name
   );
-  if (existing) return existing;
+  if (existing) {
+    categoryCache.set(cacheKey, existing.id);
+    return existing;
+  }
 
   const overwrites = [
     {
@@ -123,32 +174,14 @@ async function getOrCreateCategory(guild, name, type) {
     });
   }
 
-  return guild.channels.create({
+  const created = await guild.channels.create({
     name,
     type: ChannelType.GuildCategory,
     permissionOverwrites: overwrites,
   });
-}
 
-function isUpperStaff(member) {
-  if (!member) return false;
-  if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
-  if (STAFF_ROLE_ID && member.roles.cache.has(STAFF_ROLE_ID)) return true;
-  return false;
-}
-
-function canClaimType(member, type) {
-  if (!member) return false;
-  if (type === 'partnership') {
-    return isUpperStaff(member);
-  }
-  if (type === 'support') {
-    return isUpperStaff(member) || member.roles.cache.has(SUPPORT_ROLE_ID);
-  }
-  if (type === 'censorship') {
-    return isUpperStaff(member) || member.roles.cache.has(CENSORSHIP_ROLE_ID);
-  }
-  return false;
+  categoryCache.set(cacheKey, created.id);
+  return created;
 }
 
 const commands = [
@@ -164,25 +197,41 @@ const commands = [
     ),
 ].map((cmd) => cmd.toJSON());
 
-async function registerCommands() {
+async function registerCommandsIfNeeded() {
+  if (process.env.REGISTER_COMMANDS !== 'true') return;
   const rest = new REST({ version: '10' }).setToken(TOKEN);
   await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
   console.log('Slash commands registered globally.');
 }
 
 client.once('clientReady', async () => {
+  pointsCache = loadJsonSync(POINTS_FILE, {});
+  ticketsCache = loadJsonSync(TICKETS_FILE, {});
+  loadBanner();
+
   console.log(`Logged in as ${client.user.tag}`);
-  try {
-    await registerCommands();
-  } catch (err) {
-    console.error('Failed to register slash commands:', err);
-  }
+
+  registerCommandsIfNeeded().catch((err) =>
+    console.error('Failed to register slash commands:', err)
+  );
 });
 
 client.on('interactionCreate', async (interaction) => {
+  if (interaction.isButton() && busyInteractions.has(`${interaction.channelId}:${interaction.user.id}:${interaction.customId}`)) {
+    return;
+  }
+
+  const lockKey = interaction.isButton()
+    ? `${interaction.channelId}:${interaction.user.id}:${interaction.customId}`
+    : null;
+
+  if (lockKey) busyInteractions.add(lockKey);
+
   try {
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'stup') {
+        await interaction.deferReply({ ephemeral: true });
+
         const attachment = getBannerAttachment();
         const embed = buildBannerEmbed(
           '7RT CITY — نظام التذاكر',
@@ -195,18 +244,19 @@ client.on('interactionCreate', async (interaction) => {
             .setStyle(ButtonStyle.Primary)
         );
 
-        await interaction.reply({
+        await interaction.channel.send({
           embeds: [embed],
           components: [row],
           files: attachment ? [attachment] : [],
         });
+
+        await interaction.editReply({ content: 'تم إرسال اللوحة.' });
         return;
       }
 
       if (interaction.commandName === 'points') {
         const target = interaction.options.getUser('user') || interaction.user;
-        const points = loadPoints();
-        const count = points[target.id] || 0;
+        const count = pointsCache[target.id] || 0;
         await interaction.reply({
           content: `نقاط ${target}: **${count}**`,
           ephemeral: true,
@@ -246,6 +296,8 @@ client.on('interactionCreate', async (interaction) => {
       interaction.customId === 'ticket_censorship' ||
       interaction.customId === 'ticket_partnership'
     ) {
+      await interaction.deferReply({ ephemeral: true });
+
       const guild = interaction.guild;
       const opener = interaction.user;
 
@@ -327,21 +379,24 @@ client.on('interactionCreate', async (interaction) => {
         });
       }
 
+      const cleanName = `${prefix}-${opener.username}`
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]/g, '')
+        .slice(0, 90) || `${prefix}-${opener.id}`;
+
       const channel = await guild.channels.create({
-        name: `${prefix}-${opener.username}`
-          .toLowerCase()
-          .replace(/[^a-z0-9-_]/g, '')
-          .slice(0, 90),
+        name: cleanName,
         type: ChannelType.GuildText,
         parent: category.id,
         permissionOverwrites: overwrites,
       });
 
-      ticketMeta.set(channel.id, {
+      ticketsCache[channel.id] = {
         openerId: opener.id,
         type,
         claimedBy: null,
-      });
+      };
+      saveJsonAsync(TICKETS_FILE, ticketsCache);
 
       const attachment = getBannerAttachment();
       const embed = buildBannerEmbed(
@@ -377,15 +432,14 @@ client.on('interactionCreate', async (interaction) => {
         },
       });
 
-      await interaction.reply({
+      await interaction.editReply({
         content: `تم فتح تذكرتك: ${channel}`,
-        ephemeral: true,
       });
       return;
     }
 
     if (interaction.customId === 'claim_ticket') {
-      const meta = ticketMeta.get(interaction.channel.id);
+      const meta = ticketsCache[interaction.channel.id];
       const member = interaction.member;
 
       if (!meta) {
@@ -421,33 +475,41 @@ client.on('interactionCreate', async (interaction) => {
       }
 
       meta.claimedBy = interaction.user.id;
-      ticketMeta.set(interaction.channel.id, meta);
-
-      const points = loadPoints();
-      points[interaction.user.id] = (points[interaction.user.id] || 0) + 1;
-      savePoints(points);
+      pointsCache[interaction.user.id] = (pointsCache[interaction.user.id] || 0) + 1;
 
       await interaction.reply({
         content: `تم استلام التذكرة بواسطة ${interaction.user} وتمت إضافة نقطة له.`,
       });
+
+      saveJsonAsync(TICKETS_FILE, ticketsCache);
+      saveJsonAsync(POINTS_FILE, pointsCache);
       return;
     }
 
     if (interaction.customId === 'close_ticket') {
       await interaction.reply({ content: 'سيتم إغلاق التذكرة خلال 3 ثوانٍ...' });
-      ticketMeta.delete(interaction.channel.id);
+      delete ticketsCache[interaction.channel.id];
+      saveJsonAsync(TICKETS_FILE, ticketsCache);
+
       setTimeout(() => {
         interaction.channel.delete().catch(() => {});
       }, 3000);
     }
   } catch (err) {
     console.error('Interaction error:', err);
-    if (!interaction.replied && !interaction.deferred) {
-      await interaction
-        .reply({ content: 'حدث خطأ أثناء تنفيذ الطلب.', ephemeral: true })
-        .catch(() => {});
-    }
+    try {
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply({ content: 'حدث خطأ أثناء تنفيذ الطلب.' });
+      } else {
+        await interaction.reply({ content: 'حدث خطأ أثناء تنفيذ الطلب.', ephemeral: true });
+      }
+    } catch {}
+  } finally {
+    if (lockKey) busyInteractions.delete(lockKey);
   }
 });
+
+process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
+process.on('uncaughtException', (err) => console.error('Uncaught exception:', err));
 
 client.login(TOKEN);
