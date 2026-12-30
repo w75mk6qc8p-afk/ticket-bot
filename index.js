@@ -48,6 +48,7 @@ const BANNER_FILES = [
 
 const POINTS_FILE = path.join(__dirname, 'points.json');
 const TICKETS_FILE = path.join(__dirname, 'tickets.json');
+const LOGS_FILE = path.join(__dirname, 'logs.json');
 
 if (!TOKEN || !CLIENT_ID) {
   console.error('Missing DISCORD_TOKEN or CLIENT_ID in environment variables.');
@@ -68,6 +69,30 @@ const client = new Client({
 
 const ticketMeta = new Map();
 let commandsRegistered = false;
+
+const TICKET_TYPES = {
+  support: {
+    category: 'Support Ticket 📋',
+    prefix: 'support',
+    role: SUPPORT_ROLE_ID,
+    title: 'تذكرة الدعم الفني',
+    mention: `<@&${SUPPORT_ROLE_ID}>`,
+  },
+  censorship: {
+    category: 'Censorship Ticket',
+    prefix: 'censorship',
+    role: CENSORSHIP_ROLE_ID,
+    title: 'تذكرة طلب رقابي',
+    mention: `<@&${CENSORSHIP_ROLE_ID}>`,
+  },
+  partnership: {
+    category: 'طلب شراكة أو إعلانات',
+    prefix: 'partner',
+    role: '',
+    title: 'تذكرة طلب شراكة أو إعلان',
+    mention: '@here',
+  },
+};
 
 function parseEmoji(emojiStr) {
   const match = emojiStr.match(/^<(a?):(\w+):(\d+)>$/);
@@ -99,6 +124,37 @@ function loadPoints() {
 
 function savePoints(data) {
   writeJson(POINTS_FILE, data);
+}
+
+function loadLogsConfig() {
+  const raw = readJson(LOGS_FILE, {});
+  return {
+    system: raw.system || null,
+    tickets: raw.tickets || null,
+    points: raw.points || null,
+  };
+}
+
+function saveLogsConfig(cfg) {
+  writeJson(LOGS_FILE, {
+    system: cfg.system || null,
+    tickets: cfg.tickets || null,
+    points: cfg.points || null,
+  });
+}
+
+async function sendLog(guild, type, embed) {
+  if (!guild) return;
+  const cfg = loadLogsConfig();
+  const channelId = cfg[type];
+  if (!channelId) return;
+
+  const channel =
+    guild.channels.cache.get(channelId) ||
+    (await guild.channels.fetch(channelId).catch(() => null));
+
+  if (!channel || !channel.isTextBased()) return;
+  await channel.send({ embeds: [embed] }).catch(() => {});
 }
 
 function normalizeTicketsStore(raw) {
@@ -281,6 +337,11 @@ function ticketButtons() {
       .setEmoji(parseEmoji(EMOJI_CLAIM))
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder()
+      .setCustomId('reset_ticket_btn')
+      .setLabel('ريست')
+      .setEmoji('🔄')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
       .setCustomId('close_ticket_btn')
       .setLabel('إغلاق التذكرة')
       .setEmoji('🔒')
@@ -343,6 +404,39 @@ async function registerSlashCommands() {
               .setRequired(true)
           )
       ),
+    new SlashCommandBuilder()
+      .setName('set-system-log')
+      .setDescription('تحديد روم لوق النظام')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+      .addChannelOption(opt =>
+        opt
+          .setName('channel')
+          .setDescription('الروم النصي للوق النظام')
+          .addChannelTypes(ChannelType.GuildText)
+          .setRequired(true)
+      ),
+    new SlashCommandBuilder()
+      .setName('set-ticket-log')
+      .setDescription('تحديد روم لوق التذاكر')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+      .addChannelOption(opt =>
+        opt
+          .setName('channel')
+          .setDescription('الروم النصي للوق التذاكر')
+          .addChannelTypes(ChannelType.GuildText)
+          .setRequired(true)
+      ),
+    new SlashCommandBuilder()
+      .setName('set-points-log')
+      .setDescription('تحديد روم لوق النقاط')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+      .addChannelOption(opt =>
+        opt
+          .setName('channel')
+          .setDescription('الروم النصي للوق النقاط')
+          .addChannelTypes(ChannelType.GuildText)
+          .setRequired(true)
+      ),
   ].map(cmd => cmd.toJSON());
 
   const rest = new REST({ version: '10' }).setToken(TOKEN);
@@ -364,31 +458,7 @@ async function openTicket(interaction, type) {
   const guild = interaction.guild;
   const opener = interaction.user;
 
-  const types = {
-    support: {
-      category: 'Support Ticket 📋',
-      prefix: 'support',
-      role: SUPPORT_ROLE_ID,
-      title: 'تذكرة الدعم الفني',
-      mention: `<@&${SUPPORT_ROLE_ID}>`,
-    },
-    censorship: {
-      category: 'Censorship Ticket',
-      prefix: 'censorship',
-      role: CENSORSHIP_ROLE_ID,
-      title: 'تذكرة طلب رقابي',
-      mention: `<@&${CENSORSHIP_ROLE_ID}>`,
-    },
-    partnership: {
-      category: 'طلب شراكة أو إعلانات',
-      prefix: 'partner',
-      role: '',
-      title: 'تذكرة طلب شراكة أو إعلان',
-      mention: '@here',
-    },
-  };
-
-  const config = types[type];
+  const config = TICKET_TYPES[type];
   if (!config) {
     return interaction.editReply('نوع التذكرة غير معروف.');
   }
@@ -470,7 +540,7 @@ async function openTicket(interaction, type) {
     `${config.title} #${formattedNumber}`,
     `رقم التذكرة: **${formattedNumber}**\n` +
       `تم فتح التذكرة بواسطة ${opener}.\n` +
-      `اضغط **استلام** إذا كنت من الإدارة المختصة، أو **إغلاق التذكرة** لإنهاء الطلب.`,
+      `اضغط **استلام** إذا كنت من الإدارة المختصة، **ريست** لإعادة تهيئة الأزرار، أو **إغلاق التذكرة** لإنهاء الطلب.`,
     LIGHT_BLUE,
     file ? file.name : null
   );
@@ -483,11 +553,101 @@ async function openTicket(interaction, type) {
     allowedMentions: {
       users: [opener.id],
       roles: config.role ? [config.role] : [],
-      parse: type === 'partnership' ? ['here'] : [],
+      parse: type === 'partnership' ? ['everyone'] : [],
     },
   });
 
+  await sendLog(
+    guild,
+    'tickets',
+    new EmbedBuilder()
+      .setColor(LIGHT_BLUE)
+      .setTitle(`فتح تذكرة #${formattedNumber}`)
+      .addFields(
+        { name: 'النوع', value: config.title, inline: true },
+        { name: 'صاحب التذكرة', value: `${opener}`, inline: true },
+        { name: 'الروم', value: `${channel}`, inline: true }
+      )
+      .setTimestamp()
+  );
+
   await interaction.editReply(`تم فتح تذكرتك رقم **${formattedNumber}** بنجاح: ${channel}`);
+}
+
+async function resetTicket(interaction, meta) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const channel = interaction.channel;
+  const config = TICKET_TYPES[meta.type] || {
+    role: '',
+    title: 'تذكرة',
+    mention: '',
+  };
+
+  for (const roleId of getStaffRolesForType(meta.type)) {
+    await channel.permissionOverwrites.edit(roleId, {
+      ViewChannel: true,
+      SendMessages: true,
+      ReadMessageHistory: true,
+    }).catch(() => {});
+  }
+
+  await channel.permissionOverwrites.edit(meta.openerId, {
+    ViewChannel: true,
+    SendMessages: true,
+    ReadMessageHistory: true,
+    AttachFiles: true,
+  }).catch(() => {});
+
+  const previousClaimer = meta.claimedBy;
+  meta.claimedBy = null;
+  ticketMeta.set(channel.id, meta);
+
+  const store = loadTicketsStore();
+  store.tickets[channel.id] = meta;
+  saveTicketsStore(store);
+
+  const file = bannerFile();
+  const formattedNumber = meta.ticketNumber ? formatTicketNumber(meta.ticketNumber) : 'غير معروف';
+  const embed = bannerEmbed(
+    `${config.title} #${formattedNumber}`,
+    `تم عمل **ريست** للتذكرة بواسطة ${interaction.user}.\n` +
+      `تمت إعادة فتح الكتابة للإدارة المختصة وإعادة تفعيل الأزرار.`,
+    LIGHT_BLUE,
+    file ? file.name : null
+  );
+
+  await channel.send({
+    content: `<@${meta.openerId}> ${config.mention}`.trim(),
+    embeds: [embed],
+    components: [ticketButtons()],
+    files: file ? [file] : [],
+    allowedMentions: {
+      users: [meta.openerId],
+      roles: config.role ? [config.role] : [],
+      parse: meta.type === 'partnership' ? ['everyone'] : [],
+    },
+  });
+
+  await sendLog(
+    interaction.guild,
+    'tickets',
+    new EmbedBuilder()
+      .setColor(LIGHT_BLUE)
+      .setTitle(`ريست تذكرة #${formattedNumber}`)
+      .addFields(
+        { name: 'القناة', value: `${channel}`, inline: true },
+        { name: 'بواسطة', value: `${interaction.user}`, inline: true },
+        {
+          name: 'المستلم السابق',
+          value: previousClaimer ? `<@${previousClaimer}>` : 'لم يتم الاستلام',
+          inline: true,
+        }
+      )
+      .setTimestamp()
+  );
+
+  await interaction.editReply('تم عمل ريست للتذكرة وإعادة تفعيل الأزرار بنجاح.');
 }
 
 async function closeTicket(channel, meta, closedBy) {
@@ -503,6 +663,20 @@ async function closeTicket(channel, meta, closedBy) {
     .setTimestamp();
 
   await channel.send({ embeds: [embed] }).catch(() => {});
+
+  await sendLog(
+    channel.guild,
+    'tickets',
+    new EmbedBuilder()
+      .setColor(LIGHT_BLUE)
+      .setTitle(`إغلاق تذكرة #${formattedNumber}`)
+      .addFields(
+        { name: 'القناة', value: `#${channel.name}`, inline: true },
+        { name: 'صاحب التذكرة', value: `<@${meta.openerId}>`, inline: true },
+        { name: 'أُغلقت بواسطة', value: `${closedBy}`, inline: true }
+      )
+      .setTimestamp()
+  );
 
   const store = loadTicketsStore();
   delete store.tickets[channel.id];
@@ -537,6 +711,19 @@ client.on('interactionCreate', async interaction => {
         await interaction.deferReply();
         const file = bannerFile();
         const embed = bannerEmbed('\u200b', null, LIGHT_BLUE, file ? file.name : null);
+
+        await sendLog(
+          interaction.guild,
+          'system',
+          new EmbedBuilder()
+            .setColor(LIGHT_BLUE)
+            .setTitle('إرسال لوحة التذاكر')
+            .addFields(
+              { name: 'بواسطة', value: `${interaction.user}`, inline: true },
+              { name: 'الروم', value: `${interaction.channel}`, inline: true }
+            )
+            .setTimestamp()
+        );
 
         return interaction.editReply({
           embeds: [embed],
@@ -579,8 +766,62 @@ client.on('interactionCreate', async interaction => {
         savePoints(points);
 
         const actionLabel = sub === 'add' ? 'إضافة' : 'خصم';
+
+        await sendLog(
+          interaction.guild,
+          'points',
+          new EmbedBuilder()
+            .setColor(LIGHT_BLUE)
+            .setTitle(`${actionLabel} نقاط إداري`)
+            .addFields(
+              { name: 'الإداري', value: `${target}`, inline: true },
+              { name: 'الكمية', value: `${amount}`, inline: true },
+              { name: 'الرصيد الحالي', value: `${next}`, inline: true },
+              { name: 'بواسطة', value: `${interaction.user}`, inline: false }
+            )
+            .setTimestamp()
+        );
+
         return interaction.reply({
           content: `تم ${actionLabel} **${amount}** نقطة ${sub === 'add' ? 'لـ' : 'من'} ${target}. الرصيد الحالي: **${next}**`,
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      if (
+        interaction.commandName === 'set-system-log' ||
+        interaction.commandName === 'set-ticket-log' ||
+        interaction.commandName === 'set-points-log'
+      ) {
+        const channel = interaction.options.getChannel('channel', true);
+        const cfg = loadLogsConfig();
+
+        const map = {
+          'set-system-log': { key: 'system', label: 'لوق النظام' },
+          'set-ticket-log': { key: 'tickets', label: 'لوق التذاكر' },
+          'set-points-log': { key: 'points', label: 'لوق النقاط' },
+        };
+
+        const info = map[interaction.commandName];
+        cfg[info.key] = channel.id;
+        saveLogsConfig(cfg);
+
+        await sendLog(
+          interaction.guild,
+          'system',
+          new EmbedBuilder()
+            .setColor(LIGHT_BLUE)
+            .setTitle('تحديث إعدادات اللوق')
+            .addFields(
+              { name: 'النوع', value: info.label, inline: true },
+              { name: 'الروم الجديد', value: `${channel}`, inline: true },
+              { name: 'بواسطة', value: `${interaction.user}`, inline: true }
+            )
+            .setTimestamp()
+        );
+
+        return interaction.reply({
+          content: `تم تحديد ${channel} كـ **${info.label}**.`,
           flags: MessageFlags.Ephemeral,
         });
       }
@@ -655,6 +896,37 @@ client.on('interactionCreate', async interaction => {
         points[interaction.user.id] = (points[interaction.user.id] || 0) + 1;
         savePoints(points);
 
+        const formattedNumber = meta.ticketNumber ? formatTicketNumber(meta.ticketNumber) : 'غير معروف';
+
+        await sendLog(
+          interaction.guild,
+          'tickets',
+          new EmbedBuilder()
+            .setColor(LIGHT_BLUE)
+            .setTitle(`استلام تذكرة #${formattedNumber}`)
+            .addFields(
+              { name: 'القناة', value: `${interaction.channel}`, inline: true },
+              { name: 'المستلم', value: `${interaction.user}`, inline: true },
+              { name: 'صاحب التذكرة', value: `<@${meta.openerId}>`, inline: true }
+            )
+            .setTimestamp()
+        );
+
+        await sendLog(
+          interaction.guild,
+          'points',
+          new EmbedBuilder()
+            .setColor(LIGHT_BLUE)
+            .setTitle('إضافة نقطة تلقائية (استلام تذكرة)')
+            .addFields(
+              { name: 'الإداري', value: `${interaction.user}`, inline: true },
+              { name: 'الكمية', value: '1', inline: true },
+              { name: 'الرصيد الحالي', value: `${points[interaction.user.id]}`, inline: true },
+              { name: 'التذكرة', value: `#${formattedNumber}`, inline: true }
+            )
+            .setTimestamp()
+        );
+
         return interaction.reply({
           content:
             `تم استلام التذكرة بواسطة ${interaction.user} وتم منشن <@${meta.openerId}>.\n` +
@@ -663,6 +935,26 @@ client.on('interactionCreate', async interaction => {
             users: [interaction.user.id, meta.openerId],
           },
         });
+      }
+
+      if (interaction.customId === 'reset_ticket_btn') {
+        const meta = getTicketMeta(interaction.channelId);
+
+        if (!meta) {
+          return interaction.reply({
+            content: 'هذه القناة ليست تذكرة مسجلة.',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        if (!canManageTicket(interaction.member, meta)) {
+          return interaction.reply({
+            content: 'ليس لديك صلاحية عمل ريست لهذه التذكرة.',
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        return resetTicket(interaction, meta);
       }
 
       if (interaction.customId === 'close_ticket_btn') {
@@ -692,6 +984,16 @@ client.on('interactionCreate', async interaction => {
     }
   } catch (err) {
     console.error('Interaction error:', err);
+
+    await sendLog(
+      interaction.guild,
+      'system',
+      new EmbedBuilder()
+        .setColor(LIGHT_BLUE)
+        .setTitle('خطأ في التفاعل')
+        .setDescription(`\`\`\`${String(err.message || err).slice(0, 1800)}\`\`\``)
+        .setTimestamp()
+    );
 
     const message = err.message || 'حدث خطأ أثناء تنفيذ الطلب.';
     if (interaction.isRepliable()) {
