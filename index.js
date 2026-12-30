@@ -19,10 +19,12 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
+  MessageFlags,
 } = require('discord.js');
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
+const GUILD_ID = process.env.GUILD_ID || ''; // اختياري: لتحديث الأوامر فوراً في سيرفر محدد
 const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID || '';
 
 const SUPPORT_ROLE_ID = '1578785303471198359';
@@ -44,11 +46,20 @@ if (!TOKEN || !CLIENT_ID) {
   process.exit(1);
 }
 
+process.on('unhandledRejection', err => {
+  console.error('Unhandled Rejection:', err);
+});
+
+process.on('uncaughtException', err => {
+  console.error('Uncaught Exception:', err);
+});
+
 const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
 const ticketMeta = new Map();
+let commandsRegistered = false;
 
 function readJson(file, fallback = {}) {
   try {
@@ -56,7 +67,6 @@ function readJson(file, fallback = {}) {
       fs.writeFileSync(file, JSON.stringify(fallback, null, 2), 'utf8');
       return fallback;
     }
-
     const raw = fs.readFileSync(file, 'utf8').trim();
     return raw ? JSON.parse(raw) : fallback;
   } catch (err) {
@@ -93,20 +103,16 @@ function bannerFile() {
 
 function bannerEmbed(title = null, description = null, color = LIGHT_BLUE) {
   const embed = new EmbedBuilder().setColor(color);
-
   if (title) embed.setTitle(title);
   if (description) embed.setDescription(description);
-
   if (fs.existsSync(BANNER_FILE)) {
     embed.setImage('attachment://banner.jpg');
   }
-
   return embed;
 }
 
 function isUpperStaff(member) {
   if (!member) return false;
-
   return (
     member.permissions.has(PermissionFlagsBits.Administrator) ||
     Boolean(STAFF_ROLE_ID && member.roles.cache.has(STAFF_ROLE_ID))
@@ -115,19 +121,9 @@ function isUpperStaff(member) {
 
 function canClaimType(member, type) {
   if (!member) return false;
-
-  if (type === 'partnership') {
-    return isUpperStaff(member);
-  }
-
-  if (type === 'support') {
-    return isUpperStaff(member) || member.roles.cache.has(SUPPORT_ROLE_ID);
-  }
-
-  if (type === 'censorship') {
-    return isUpperStaff(member) || member.roles.cache.has(CENSORSHIP_ROLE_ID);
-  }
-
+  if (type === 'partnership') return isUpperStaff(member);
+  if (type === 'support') return isUpperStaff(member) || member.roles.cache.has(SUPPORT_ROLE_ID);
+  if (type === 'censorship') return isUpperStaff(member) || member.roles.cache.has(CENSORSHIP_ROLE_ID);
   return false;
 }
 
@@ -153,7 +149,6 @@ async function getOrCreateCategory(guild, name, type) {
   let category = guild.channels.cache.find(
     ch => ch.type === ChannelType.GuildCategory && ch.name === name
   );
-
   if (category) return category;
 
   const overwrites = [
@@ -201,13 +196,11 @@ function ticketTypeMenu() {
           .setDescription('افتح تذكرة للدعم الفني')
           .setValue('support')
           .setEmoji(EMOJI_SUPPORT),
-
         new StringSelectMenuOptionBuilder()
           .setLabel('طلب رقابي')
           .setDescription('افتح تذكرة للرقابة')
           .setValue('censorship')
           .setEmoji(EMOJI_CENSORSHIP),
-
         new StringSelectMenuOptionBuilder()
           .setLabel('طلب شراكة أو إعلان')
           .setDescription('طلبات الشراكة والإعلانات')
@@ -224,7 +217,6 @@ function ticketButtons() {
       .setLabel('استلام')
       .setEmoji(EMOJI_CLAIM)
       .setStyle(ButtonStyle.Success),
-
     new ButtonBuilder()
       .setCustomId('close_ticket_btn')
       .setLabel('إغلاق التذكرة')
@@ -238,11 +230,44 @@ function makeTicketName(prefix, username) {
     .toLowerCase()
     .replace(/[^a-z0-9-_]/g, '')
     .slice(0, 70);
-
   return `${prefix}-${safe || 'member'}`.slice(0, 90);
 }
 
+async function registerSlashCommands() {
+  if (commandsRegistered) return;
+
+  const commands = [
+    new SlashCommandBuilder()
+      .setName('stup')
+      .setDescription('إرسال لوحة التذاكر الرئيسية')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+    new SlashCommandBuilder()
+      .setName('points')
+      .setDescription('عرض نقاط إداري')
+      .addUserOption(opt =>
+        opt
+          .setName('user')
+          .setDescription('الإداري (اختياري)')
+          .setRequired(false)
+      ),
+  ].map(cmd => cmd.toJSON());
+
+  const rest = new REST({ version: '10' }).setToken(TOKEN);
+
+  if (GUILD_ID) {
+    await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: commands });
+    console.log(`Guild slash commands registered for ${GUILD_ID}.`);
+  } else {
+    await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
+    console.log('Global slash commands registered.');
+  }
+
+  commandsRegistered = true;
+}
+
 async function openTicket(interaction, type) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
   const guild = interaction.guild;
   const opener = interaction.user;
 
@@ -272,10 +297,7 @@ async function openTicket(interaction, type) {
 
   const config = types[type];
   if (!config) {
-    return interaction.reply({
-      content: 'نوع التذكرة غير معروف.',
-      ephemeral: true,
-    });
+    return interaction.editReply('نوع التذكرة غير معروف.');
   }
 
   const allTickets = loadTickets();
@@ -284,10 +306,9 @@ async function openTicket(interaction, type) {
   );
 
   if (alreadyOpen && guild.channels.cache.has(alreadyOpen.channelId)) {
-    return interaction.reply({
-      content: `لديك تذكرة مفتوحة من هذا النوع بالفعل: <#${alreadyOpen.channelId}>`,
-      ephemeral: true,
-    });
+    return interaction.editReply(
+      `لديك تذكرة مفتوحة من هذا النوع بالفعل: <#${alreadyOpen.channelId}>`
+    );
   }
 
   const category = await getOrCreateCategory(guild, config.category, type);
@@ -367,10 +388,7 @@ async function openTicket(interaction, type) {
     },
   });
 
-  await interaction.reply({
-    content: `تم فتح تذكرتك بنجاح: ${channel}`,
-    ephemeral: true,
-  });
+  await interaction.editReply(`تم فتح تذكرتك بنجاح: ${channel}`);
 }
 
 async function closeTicket(channel, meta, reason, closedBy) {
@@ -404,27 +422,8 @@ client.once('clientReady', async () => {
     ticketMeta.set(channelId, meta);
   }
 
-  const commands = [
-    new SlashCommandBuilder()
-      .setName('stup')
-      .setDescription('إرسال لوحة التذاكر الرئيسية')
-      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
-
-    new SlashCommandBuilder()
-      .setName('points')
-      .setDescription('عرض نقاط إداري')
-      .addUserOption(opt =>
-        opt
-          .setName('user')
-          .setDescription('الإداري (اختياري)')
-          .setRequired(false)
-      ),
-  ].map(cmd => cmd.toJSON());
-
   try {
-    const rest = new REST({ version: '10' }).setToken(TOKEN);
-    await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
-    console.log('Slash commands registered.');
+    await registerSlashCommands();
   } catch (err) {
     console.error('Command registration failed:', err);
   }
@@ -434,9 +433,10 @@ client.on('interactionCreate', async interaction => {
   try {
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'stup') {
+        await interaction.deferReply();
         const files = bannerFile();
 
-        return interaction.reply({
+        return interaction.editReply({
           embeds: [bannerEmbed(null, null, LIGHT_BLUE)],
           components: [ticketTypeMenu()],
           files: files ? [files] : [],
@@ -449,7 +449,7 @@ client.on('interactionCreate', async interaction => {
 
         return interaction.reply({
           content: `نقاط ${target}: **${points[target.id] || 0}**`,
-          ephemeral: true,
+          flags: MessageFlags.Ephemeral,
         });
       }
     }
@@ -467,28 +467,28 @@ client.on('interactionCreate', async interaction => {
         if (!meta) {
           return interaction.reply({
             content: 'تعذر التحقق من بيانات التذكرة.',
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
         }
 
         if (!canClaimType(interaction.member, meta.type)) {
           return interaction.reply({
             content: 'هذا الزر مخصص للإدارة المختصة فقط.',
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
         }
 
         if (interaction.user.id === meta.openerId) {
           return interaction.reply({
             content: 'لا يمكنك استلام تذكرة قمت بفتحها بنفسك.',
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
         }
 
         if (meta.claimedBy) {
           return interaction.reply({
             content: `تم استلام التذكرة مسبقاً بواسطة <@${meta.claimedBy}>.`,
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
         }
 
@@ -499,7 +499,6 @@ client.on('interactionCreate', async interaction => {
         allTickets[interaction.channelId] = meta;
         saveTickets(allTickets);
 
-        // منع بقية الإدارة من الكتابة والسماح للمستلم وصاحب التذكرة فقط
         for (const roleId of getStaffRolesForType(meta.type)) {
           await interaction.channel.permissionOverwrites.edit(roleId, {
             SendMessages: false,
@@ -540,14 +539,14 @@ client.on('interactionCreate', async interaction => {
         if (!meta) {
           return interaction.reply({
             content: 'هذه القناة ليست تذكرة مسجلة.',
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
         }
 
         if (!canManageTicket(interaction.member, meta)) {
           return interaction.reply({
             content: 'ليس لديك صلاحية إغلاق هذه التذكرة.',
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
         }
 
@@ -574,7 +573,7 @@ client.on('interactionCreate', async interaction => {
         if (!meta || !canManageTicket(interaction.member, meta)) {
           return interaction.reply({
             content: 'لا تملك صلاحية إغلاق هذه التذكرة.',
-            ephemeral: true,
+            flags: MessageFlags.Ephemeral,
           });
         }
 
@@ -582,7 +581,7 @@ client.on('interactionCreate', async interaction => {
 
         await interaction.reply({
           content: 'سيتم إغلاق التذكرة خلال 4 ثوانٍ...',
-          ephemeral: true,
+          flags: MessageFlags.Ephemeral,
         });
 
         await closeTicket(interaction.channel, meta, reason, interaction.user);
@@ -592,10 +591,20 @@ client.on('interactionCreate', async interaction => {
     console.error('Interaction error:', err);
 
     const message = err.message || 'حدث خطأ أثناء تنفيذ الطلب.';
-    if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
-      await interaction.reply({ content: message, ephemeral: true }).catch(() => {});
+    if (interaction.isRepliable()) {
+      if (interaction.deferred) {
+        await interaction.editReply(message).catch(() => {});
+      } else if (!interaction.replied) {
+        await interaction.reply({ content: message, flags: MessageFlags.Ephemeral }).catch(() => {});
+      }
     }
   }
+});
+
+process.on('SIGTERM', () => {
+  console.log('Received SIGTERM, shutting down gracefully...');
+  client.destroy();
+  process.exit(0);
 });
 
 client.login(TOKEN);
