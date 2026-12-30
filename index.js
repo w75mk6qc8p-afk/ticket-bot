@@ -13,13 +13,17 @@ const {
   ButtonBuilder,
   ButtonStyle,
   StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
   EmbedBuilder,
   AttachmentBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } = require('discord.js');
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
-const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID;
+const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID || '';
 
 const SUPPORT_ROLE_ID = '1578785303471198359';
 const CENSORSHIP_ROLE_ID = '1576023829803696201';
@@ -29,13 +33,14 @@ const EMOJI_CENSORSHIP = '<a:19:1577610127630929992>';
 const EMOJI_PARTNERSHIP = '<:pp521:1584614042788700250>';
 const EMOJI_CLAIM = '<:7rt_56:1584690043484770476>';
 
-const BLUE = 0x65C7FF;
+const LIGHT_BLUE = 0x65C7FF;
 
-const POINTS_FILE = path.join(__dirname, 'points.json');
 const BANNER_FILE = path.join(__dirname, 'banner.jpg');
+const POINTS_FILE = path.join(__dirname, 'points.json');
+const TICKETS_FILE = path.join(__dirname, 'tickets.json');
 
 if (!TOKEN || !CLIENT_ID) {
-  console.error('Missing DISCORD_TOKEN or CLIENT_ID');
+  console.error('Missing DISCORD_TOKEN or CLIENT_ID in environment variables.');
   process.exit(1);
 }
 
@@ -43,41 +48,56 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
-// بيانات التذاكر المفتوحة
 const ticketMeta = new Map();
 
-function loadPoints() {
+function readJson(file, fallback = {}) {
   try {
-    if (!fs.existsSync(POINTS_FILE)) {
-      fs.writeFileSync(POINTS_FILE, '{}');
-      return {};
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(file, JSON.stringify(fallback, null, 2), 'utf8');
+      return fallback;
     }
 
-    return JSON.parse(fs.readFileSync(POINTS_FILE, 'utf8') || '{}');
-  } catch {
-    return {};
+    const raw = fs.readFileSync(file, 'utf8').trim();
+    return raw ? JSON.parse(raw) : fallback;
+  } catch (err) {
+    console.error(`Could not read ${path.basename(file)}:`, err);
+    return fallback;
   }
 }
 
+function writeJson(file, data) {
+  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+}
+
+function loadPoints() {
+  return readJson(POINTS_FILE, {});
+}
+
 function savePoints(data) {
-  fs.writeFileSync(POINTS_FILE, JSON.stringify(data, null, 2));
+  writeJson(POINTS_FILE, data);
 }
 
-function getBannerAttachment() {
-  if (!fs.existsSync(BANNER_FILE)) return null;
-
-  return new AttachmentBuilder(BANNER_FILE, {
-    name: 'banner.jpg',
-  });
+function loadTickets() {
+  return readJson(TICKETS_FILE, {});
 }
 
-function buildEmbed(title, description, includeBanner = true) {
-  const embed = new EmbedBuilder().setColor(BLUE);
+function saveTickets(data) {
+  writeJson(TICKETS_FILE, data);
+}
+
+function bannerFile() {
+  return fs.existsSync(BANNER_FILE)
+    ? new AttachmentBuilder(BANNER_FILE, { name: 'banner.jpg' })
+    : null;
+}
+
+function bannerEmbed(title = null, description = null, color = LIGHT_BLUE) {
+  const embed = new EmbedBuilder().setColor(color);
 
   if (title) embed.setTitle(title);
   if (description) embed.setDescription(description);
 
-  if (includeBanner && fs.existsSync(BANNER_FILE)) {
+  if (fs.existsSync(BANNER_FILE)) {
     embed.setImage('attachment://banner.jpg');
   }
 
@@ -87,43 +107,46 @@ function buildEmbed(title, description, includeBanner = true) {
 function isUpperStaff(member) {
   if (!member) return false;
 
-  if (member.permissions.has(PermissionFlagsBits.Administrator)) {
-    return true;
-  }
-
-  return Boolean(STAFF_ROLE_ID && member.roles.cache.has(STAFF_ROLE_ID));
+  return (
+    member.permissions.has(PermissionFlagsBits.Administrator) ||
+    Boolean(STAFF_ROLE_ID && member.roles.cache.has(STAFF_ROLE_ID))
+  );
 }
 
 function canClaimType(member, type) {
   if (!member) return false;
 
-  if (isUpperStaff(member)) return true;
+  if (type === 'partnership') {
+    return isUpperStaff(member);
+  }
 
   if (type === 'support') {
-    return member.roles.cache.has(SUPPORT_ROLE_ID);
+    return isUpperStaff(member) || member.roles.cache.has(SUPPORT_ROLE_ID);
   }
 
   if (type === 'censorship') {
-    return member.roles.cache.has(CENSORSHIP_ROLE_ID);
+    return isUpperStaff(member) || member.roles.cache.has(CENSORSHIP_ROLE_ID);
   }
 
   return false;
 }
 
-function getStaffRoles(type) {
+function canManageTicket(member, meta) {
+  if (!member || !meta) return false;
+  return (
+    member.id === meta.openerId ||
+    member.id === meta.claimedBy ||
+    isUpperStaff(member) ||
+    canClaimType(member, meta.type)
+  );
+}
+
+function getStaffRolesForType(type) {
   const roles = [];
-
   if (STAFF_ROLE_ID) roles.push(STAFF_ROLE_ID);
-
-  if (type === 'support') {
-    roles.push(SUPPORT_ROLE_ID);
-  }
-
-  if (type === 'censorship') {
-    roles.push(CENSORSHIP_ROLE_ID);
-  }
-
-  return [...new Set(roles.filter(Boolean))];
+  if (type === 'support' && SUPPORT_ROLE_ID) roles.push(SUPPORT_ROLE_ID);
+  if (type === 'censorship' && CENSORSHIP_ROLE_ID) roles.push(CENSORSHIP_ROLE_ID);
+  return [...new Set(roles)];
 }
 
 async function getOrCreateCategory(guild, name, type) {
@@ -149,7 +172,7 @@ async function getOrCreateCategory(guild, name, type) {
     },
   ];
 
-  for (const roleId of getStaffRoles(type)) {
+  for (const roleId of getStaffRolesForType(type)) {
     overwrites.push({
       id: roleId,
       allow: [
@@ -167,362 +190,410 @@ async function getOrCreateCategory(guild, name, type) {
   });
 }
 
-function buildTicketMenuRow() {
+function ticketTypeMenu() {
   return new ActionRowBuilder().addComponents(
     new StringSelectMenuBuilder()
-      .setCustomId('ticket_select_menu')
-      .setPlaceholder('اختر نوع التذكرة من القائمة...')
-      .addOptions([
-        {
-          label: 'الدعم الفني',
-          description: 'فتح تذكرة دعم فني',
-          value: 'ticket_support',
-          emoji: EMOJI_SUPPORT,
-        },
-        {
-          label: 'طلب رقابي',
-          description: 'فتح تذكرة طلب رقابي',
-          value: 'ticket_censorship',
-          emoji: EMOJI_CENSORSHIP,
-        },
-        {
-          label: 'طلب شراكة أو إعلان',
-          description: 'فتح تذكرة شراكة أو إعلان',
-          value: 'ticket_partnership',
-          emoji: EMOJI_PARTNERSHIP,
-        },
-      ])
+      .setCustomId('ticket_type_menu')
+      .setPlaceholder('اختر خيار التذكرة')
+      .addOptions(
+        new StringSelectMenuOptionBuilder()
+          .setLabel('الدعم الفني')
+          .setDescription('افتح تذكرة للدعم الفني')
+          .setValue('support')
+          .setEmoji(EMOJI_SUPPORT),
+
+        new StringSelectMenuOptionBuilder()
+          .setLabel('طلب رقابي')
+          .setDescription('افتح تذكرة للرقابة')
+          .setValue('censorship')
+          .setEmoji(EMOJI_CENSORSHIP),
+
+        new StringSelectMenuOptionBuilder()
+          .setLabel('طلب شراكة أو إعلان')
+          .setDescription('طلبات الشراكة والإعلانات')
+          .setValue('partnership')
+          .setEmoji(EMOJI_PARTNERSHIP)
+      )
   );
 }
 
-// أوامر البوت
-const commands = [
-  new SlashCommandBuilder()
-    .setName('stup')
-    .setDescription('إرسال لوحة تذاكر 7RT CITY')
-    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+function ticketButtons() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('claim_ticket')
+      .setLabel('استلام')
+      .setEmoji(EMOJI_CLAIM)
+      .setStyle(ButtonStyle.Success),
 
-  new SlashCommandBuilder()
-    .setName('points')
-    .setDescription('عرض نقاط إداري')
-    .addUserOption(option =>
-      option
-        .setName('user')
-        .setDescription('الإداري')
-        .setRequired(false)
-    ),
-].map(command => command.toJSON());
+    new ButtonBuilder()
+      .setCustomId('close_ticket_btn')
+      .setLabel('إغلاق التذكرة')
+      .setEmoji('🔒')
+      .setStyle(ButtonStyle.Danger)
+  );
+}
 
-async function registerCommands() {
-  const rest = new REST({ version: '10' }).setToken(TOKEN);
+function makeTicketName(prefix, username) {
+  const safe = username
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]/g, '')
+    .slice(0, 70);
 
-  await rest.put(
-    Routes.applicationCommands(CLIENT_ID),
-    { body: commands }
+  return `${prefix}-${safe || 'member'}`.slice(0, 90);
+}
+
+async function openTicket(interaction, type) {
+  const guild = interaction.guild;
+  const opener = interaction.user;
+
+  const types = {
+    support: {
+      category: 'Support Ticket 📋',
+      prefix: 'support',
+      role: SUPPORT_ROLE_ID,
+      title: 'تذكرة الدعم الفني',
+      mention: `<@&${SUPPORT_ROLE_ID}>`,
+    },
+    censorship: {
+      category: 'Censorship Ticket',
+      prefix: 'censorship',
+      role: CENSORSHIP_ROLE_ID,
+      title: 'تذكرة طلب رقابي',
+      mention: `<@&${CENSORSHIP_ROLE_ID}>`,
+    },
+    partnership: {
+      category: 'طلب شراكة أو إعلانات',
+      prefix: 'partner',
+      role: '',
+      title: 'تذكرة طلب شراكة أو إعلان',
+      mention: '@here',
+    },
+  };
+
+  const config = types[type];
+  if (!config) {
+    return interaction.reply({
+      content: 'نوع التذكرة غير معروف.',
+      ephemeral: true,
+    });
+  }
+
+  const allTickets = loadTickets();
+  const alreadyOpen = Object.values(allTickets).find(
+    t => t.guildId === guild.id && t.openerId === opener.id && t.type === type
   );
 
-  console.log('Slash commands registered.');
+  if (alreadyOpen && guild.channels.cache.has(alreadyOpen.channelId)) {
+    return interaction.reply({
+      content: `لديك تذكرة مفتوحة من هذا النوع بالفعل: <#${alreadyOpen.channelId}>`,
+      ephemeral: true,
+    });
+  }
+
+  const category = await getOrCreateCategory(guild, config.category, type);
+
+  const overwrites = [
+    {
+      id: guild.roles.everyone.id,
+      deny: [PermissionFlagsBits.ViewChannel],
+    },
+    {
+      id: opener.id,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+        PermissionFlagsBits.AttachFiles,
+      ],
+    },
+    {
+      id: client.user.id,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+        PermissionFlagsBits.ManageChannels,
+      ],
+    },
+  ];
+
+  for (const roleId of getStaffRolesForType(type)) {
+    overwrites.push({
+      id: roleId,
+      allow: [
+        PermissionFlagsBits.ViewChannel,
+        PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+      ],
+    });
+  }
+
+  const channel = await guild.channels.create({
+    name: makeTicketName(config.prefix, opener.username),
+    type: ChannelType.GuildText,
+    parent: category.id,
+    permissionOverwrites: overwrites,
+  });
+
+  const meta = {
+    guildId: guild.id,
+    channelId: channel.id,
+    openerId: opener.id,
+    type,
+    claimedBy: null,
+    openedAt: Date.now(),
+  };
+
+  ticketMeta.set(channel.id, meta);
+  allTickets[channel.id] = meta;
+  saveTickets(allTickets);
+
+  const files = bannerFile();
+
+  await channel.send({
+    content: `${opener} ${config.mention}`,
+    embeds: [
+      bannerEmbed(
+        config.title,
+        `تم فتح التذكرة بواسطة ${opener}.\nاضغط **استلام** إذا كنت من الإدارة المختصة، أو **إغلاق التذكرة** لإنهاء الطلب.`
+      ),
+    ],
+    components: [ticketButtons()],
+    files: files ? [files] : [],
+    allowedMentions: {
+      users: [opener.id],
+      roles: config.role ? [config.role] : [],
+      parse: type === 'partnership' ? ['here'] : [],
+    },
+  });
+
+  await interaction.reply({
+    content: `تم فتح تذكرتك بنجاح: ${channel}`,
+    ephemeral: true,
+  });
+}
+
+async function closeTicket(channel, meta, reason, closedBy) {
+  const embed = new EmbedBuilder()
+    .setColor(LIGHT_BLUE)
+    .setTitle('تم إغلاق التذكرة')
+    .addFields(
+      { name: 'صاحب التذكرة', value: `<@${meta.openerId}>`, inline: true },
+      { name: 'بواسطة', value: `${closedBy}`, inline: true },
+      { name: 'السبب', value: reason || 'لم يتم تحديد سبب', inline: false }
+    )
+    .setTimestamp();
+
+  await channel.send({ embeds: [embed] }).catch(() => {});
+
+  const allTickets = loadTickets();
+  delete allTickets[channel.id];
+  saveTickets(allTickets);
+  ticketMeta.delete(channel.id);
+
+  setTimeout(() => {
+    channel.delete('Ticket closed').catch(() => {});
+  }, 4000);
 }
 
 client.once('clientReady', async () => {
   console.log(`Logged in as ${client.user.tag}`);
 
+  const saved = loadTickets();
+  for (const [channelId, meta] of Object.entries(saved)) {
+    ticketMeta.set(channelId, meta);
+  }
+
+  const commands = [
+    new SlashCommandBuilder()
+      .setName('stup')
+      .setDescription('إرسال لوحة التذاكر الرئيسية')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+    new SlashCommandBuilder()
+      .setName('points')
+      .setDescription('عرض نقاط إداري')
+      .addUserOption(opt =>
+        opt
+          .setName('user')
+          .setDescription('الإداري (اختياري)')
+          .setRequired(false)
+      ),
+  ].map(cmd => cmd.toJSON());
+
   try {
-    await registerCommands();
-  } catch (error) {
-    console.error(error);
+    const rest = new REST({ version: '10' }).setToken(TOKEN);
+    await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
+    console.log('Slash commands registered.');
+  } catch (err) {
+    console.error('Command registration failed:', err);
   }
 });
 
 client.on('interactionCreate', async interaction => {
   try {
-    // أوامر السلاش
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'stup') {
-        const attachment = getBannerAttachment();
+        const files = bannerFile();
 
-        // البنر فقط بدون عنوان أو نص فوقه
-        const embed = buildEmbed(null, null, true);
-
-        await interaction.reply({
-          embeds: [embed],
-          components: [buildTicketMenuRow()],
-          files: attachment ? [attachment] : [],
+        return interaction.reply({
+          embeds: [bannerEmbed(null, null, LIGHT_BLUE)],
+          components: [ticketTypeMenu()],
+          files: files ? [files] : [],
         });
-
-        return;
       }
 
       if (interaction.commandName === 'points') {
-        const target =
-          interaction.options.getUser('user') || interaction.user;
-
+        const target = interaction.options.getUser('user') || interaction.user;
         const points = loadPoints();
 
-        await interaction.reply({
+        return interaction.reply({
           content: `نقاط ${target}: **${points[target.id] || 0}**`,
           ephemeral: true,
         });
       }
-
-      return;
     }
 
-    // اختيار نوع التذكرة من المنيو
     if (interaction.isStringSelectMenu()) {
-      if (interaction.customId === 'ticket_select_menu') {
-        const selected = interaction.values[0];
-        const guild = interaction.guild;
-        const opener = interaction.user;
+      if (interaction.customId === 'ticket_type_menu') {
+        return openTicket(interaction, interaction.values[0]);
+      }
+    }
 
-        let type = 'support';
-        let categoryName = 'Support Ticket 📋';
-        let title = 'الدعم الفني';
-        let prefix = 'support';
-        let mentionText = `${opener} <@&${SUPPORT_ROLE_ID}>`;
-        let pingRoles = [SUPPORT_ROLE_ID];
+    if (interaction.isButton()) {
+      if (interaction.customId === 'claim_ticket') {
+        const meta = ticketMeta.get(interaction.channelId) || loadTickets()[interaction.channelId];
 
-        if (selected === 'ticket_censorship') {
-          type = 'censorship';
-          categoryName = 'Censorship Ticket';
-          title = 'طلب رقابي';
-          prefix = 'censorship';
-
-          mentionText = `${opener} <@&${CENSORSHIP_ROLE_ID}>`;
-          pingRoles = [CENSORSHIP_ROLE_ID];
-        }
-
-        if (selected === 'ticket_partnership') {
-          type = 'partnership';
-          categoryName = 'Partnership Ticket';
-          title = 'طلب شراكة أو إعلان';
-          prefix = 'partner';
-
-          mentionText = `${opener} @here`;
-          pingRoles = [];
-        }
-
-        const category = await getOrCreateCategory(
-          guild,
-          categoryName,
-          type
-        );
-
-        const overwrites = [
-          {
-            id: guild.roles.everyone.id,
-            deny: [PermissionFlagsBits.ViewChannel],
-          },
-          {
-            id: opener.id,
-            allow: [
-              PermissionFlagsBits.ViewChannel,
-              PermissionFlagsBits.SendMessages,
-              PermissionFlagsBits.ReadMessageHistory,
-              PermissionFlagsBits.AttachFiles,
-            ],
-          },
-          {
-            id: client.user.id,
-            allow: [
-              PermissionFlagsBits.ViewChannel,
-              PermissionFlagsBits.SendMessages,
-              PermissionFlagsBits.ReadMessageHistory,
-              PermissionFlagsBits.ManageChannels,
-            ],
-          },
-        ];
-
-        for (const roleId of getStaffRoles(type)) {
-          overwrites.push({
-            id: roleId,
-            allow: [
-              PermissionFlagsBits.ViewChannel,
-              PermissionFlagsBits.SendMessages,
-              PermissionFlagsBits.ReadMessageHistory,
-            ],
+        if (!meta) {
+          return interaction.reply({
+            content: 'تعذر التحقق من بيانات التذكرة.',
+            ephemeral: true,
           });
         }
 
-        const channel = await guild.channels.create({
-          name: `${prefix}-${opener.username}`
-            .toLowerCase()
-            .replace(/[^a-z0-9-_]/g, '')
-            .slice(0, 90),
-          type: ChannelType.GuildText,
-          parent: category.id,
-          permissionOverwrites: overwrites,
-        });
+        if (!canClaimType(interaction.member, meta.type)) {
+          return interaction.reply({
+            content: 'هذا الزر مخصص للإدارة المختصة فقط.',
+            ephemeral: true,
+          });
+        }
 
-        ticketMeta.set(channel.id, {
-          openerId: opener.id,
-          type,
-          claimedBy: null,
-        });
+        if (interaction.user.id === meta.openerId) {
+          return interaction.reply({
+            content: 'لا يمكنك استلام تذكرة قمت بفتحها بنفسك.',
+            ephemeral: true,
+          });
+        }
 
-        const attachment = getBannerAttachment();
+        if (meta.claimedBy) {
+          return interaction.reply({
+            content: `تم استلام التذكرة مسبقاً بواسطة <@${meta.claimedBy}>.`,
+            ephemeral: true,
+          });
+        }
 
-        const embed = buildEmbed(
-          `7RT CITY | ${title}`,
-          `**تم فتح التذكرة بواسطة ${opener}**\n\n` +
-          'انتظر استلام الإدارة المختصة.\n\n' +
-          'يرجى شرح طلبك بشكل واضح.',
-          true
-        );
+        meta.claimedBy = interaction.user.id;
+        ticketMeta.set(interaction.channelId, meta);
 
-        const row = new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setCustomId('claim_ticket')
-            .setLabel('استلام')
-            .setEmoji(EMOJI_CLAIM)
-            .setStyle(ButtonStyle.Success),
+        const allTickets = loadTickets();
+        allTickets[interaction.channelId] = meta;
+        saveTickets(allTickets);
 
-          new ButtonBuilder()
-            .setCustomId('close_ticket')
-            .setLabel('إغلاق التذكرة')
-            .setEmoji('🔒')
-            .setStyle(ButtonStyle.Danger)
-        );
+        // منع بقية الإدارة من الكتابة والسماح للمستلم وصاحب التذكرة فقط
+        for (const roleId of getStaffRolesForType(meta.type)) {
+          await interaction.channel.permissionOverwrites.edit(roleId, {
+            SendMessages: false,
+          }).catch(() => {});
+        }
 
-        await channel.send({
-          content: mentionText,
-          embeds: [embed],
-          components: [row],
-          files: attachment ? [attachment] : [],
+        await interaction.channel.permissionOverwrites.edit(interaction.user.id, {
+          ViewChannel: true,
+          SendMessages: true,
+          ReadMessageHistory: true,
+          AttachFiles: true,
+        }).catch(() => {});
+
+        await interaction.channel.permissionOverwrites.edit(meta.openerId, {
+          ViewChannel: true,
+          SendMessages: true,
+          ReadMessageHistory: true,
+          AttachFiles: true,
+        }).catch(() => {});
+
+        const points = loadPoints();
+        points[interaction.user.id] = (points[interaction.user.id] || 0) + 1;
+        savePoints(points);
+
+        return interaction.reply({
+          content:
+            `تم استلام التذكرة بواسطة ${interaction.user} وتم منشن <@${meta.openerId}>.\n` +
+            `الكتابة الآن متاحة لصاحب التذكرة والإداري المستلم فقط.`,
           allowedMentions: {
-            parse: type === 'partnership' ? ['here'] : [],
-            users: [opener.id],
-            roles: pingRoles,
+            users: [interaction.user.id, meta.openerId],
           },
         });
-
-        await interaction.reply({
-          content: `تم فتح تذكرتك بنجاح: ${channel}`,
-          ephemeral: true,
-        });
       }
 
-      return;
+      if (interaction.customId === 'close_ticket_btn') {
+        const meta = ticketMeta.get(interaction.channelId) || loadTickets()[interaction.channelId];
+
+        if (!meta) {
+          return interaction.reply({
+            content: 'هذه القناة ليست تذكرة مسجلة.',
+            ephemeral: true,
+          });
+        }
+
+        if (!canManageTicket(interaction.member, meta)) {
+          return interaction.reply({
+            content: 'ليس لديك صلاحية إغلاق هذه التذكرة.',
+            ephemeral: true,
+          });
+        }
+
+        const modal = new ModalBuilder()
+          .setCustomId('close_ticket_modal')
+          .setTitle('إغلاق التذكرة');
+
+        const input = new TextInputBuilder()
+          .setCustomId('close_reason')
+          .setLabel('سبب الإغلاق (اختياري)')
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(false)
+          .setMaxLength(500);
+
+        modal.addComponents(new ActionRowBuilder().addComponents(input));
+        return interaction.showModal(modal);
+      }
     }
 
-    if (!interaction.isButton()) return;
+    if (interaction.isModalSubmit()) {
+      if (interaction.customId === 'close_ticket_modal') {
+        const meta = ticketMeta.get(interaction.channelId) || loadTickets()[interaction.channelId];
 
-    // استلام التذكرة
-    if (interaction.customId === 'claim_ticket') {
-      const channel = interaction.channel;
-      const meta = ticketMeta.get(channel.id);
-      const member = interaction.member;
+        if (!meta || !canManageTicket(interaction.member, meta)) {
+          return interaction.reply({
+            content: 'لا تملك صلاحية إغلاق هذه التذكرة.',
+            ephemeral: true,
+          });
+        }
 
-      if (!meta) {
+        const reason = interaction.fields.getTextInputValue('close_reason') || 'لم يتم تحديد سبب';
+
         await interaction.reply({
-          content: 'تعذر العثور على بيانات التذكرة.',
+          content: 'سيتم إغلاق التذكرة خلال 4 ثوانٍ...',
           ephemeral: true,
         });
-        return;
+
+        await closeTicket(interaction.channel, meta, reason, interaction.user);
       }
-
-      if (!canClaimType(member, meta.type)) {
-        await interaction.reply({
-          content: 'هذا الزر مخصص للإدارة المختصة فقط.',
-          ephemeral: true,
-        });
-        return;
-      }
-
-      if (interaction.user.id === meta.openerId) {
-        await interaction.reply({
-          content: 'لا يمكنك استلام تذكرة قمت بفتحها.',
-          ephemeral: true,
-        });
-        return;
-      }
-
-      if (meta.claimedBy) {
-        await interaction.reply({
-          content: `التذكرة مستلمة مسبقاً بواسطة <@${meta.claimedBy}>.`,
-          ephemeral: true,
-        });
-        return;
-      }
-
-      meta.claimedBy = interaction.user.id;
-      ticketMeta.set(channel.id, meta);
-
-      // منع بقية الإدارة من الكتابة بعد الاستلام
-      for (const roleId of getStaffRoles(meta.type)) {
-        await channel.permissionOverwrites.edit(roleId, {
-          SendMessages: false,
-        });
-      }
-
-      // السماح للإداري المستلم بالكتابة
-      await channel.permissionOverwrites.edit(interaction.user.id, {
-        ViewChannel: true,
-        SendMessages: true,
-        ReadMessageHistory: true,
-      });
-
-      // إضافة نقطة للإداري
-      const points = loadPoints();
-      points[interaction.user.id] = (points[interaction.user.id] || 0) + 1;
-      savePoints(points);
-
-      await interaction.reply({
-        content:
-          `تم استلام التذكرة بواسطة ${interaction.user}\n` +
-          `تمت إضافة نقطة للإداري.\n` +
-          `الآن الكتابة متاحة لصاحب التذكرة والإداري المستلم فقط.`,
-      });
-
-      return;
     }
+  } catch (err) {
+    console.error('Interaction error:', err);
 
-    // إغلاق التذكرة
-    if (interaction.customId === 'close_ticket') {
-      const channel = interaction.channel;
-      const meta = ticketMeta.get(channel.id);
-
-      if (!meta) {
-        await interaction.reply({
-          content: 'تعذر العثور على بيانات التذكرة.',
-          ephemeral: true,
-        });
-        return;
-      }
-
-      const canClose =
-        interaction.user.id === meta.openerId ||
-        interaction.user.id === meta.claimedBy ||
-        isUpperStaff(interaction.member);
-
-      if (!canClose) {
-        await interaction.reply({
-          content: 'ليس لديك صلاحية إغلاق هذه التذكرة.',
-          ephemeral: true,
-        });
-        return;
-      }
-
-      await interaction.reply({
-        content: 'سيتم إغلاق التذكرة خلال 3 ثوانٍ...',
-      });
-
-      ticketMeta.delete(channel.id);
-
-      setTimeout(() => {
-        channel.delete().catch(() => {});
-      }, 3000);
-
-      return;
-    }
-  } catch (error) {
-    console.error('Interaction error:', error);
-
-    if (!interaction.replied && !interaction.deferred) {
-      await interaction.reply({
-        content: 'حدث خطأ أثناء تنفيذ الطلب.',
-        ephemeral: true,
-      }).catch(() => {});
+    const message = err.message || 'حدث خطأ أثناء تنفيذ الطلب.';
+    if (interaction.isRepliable() && !interaction.replied && !interaction.deferred) {
+      await interaction.reply({ content: message, ephemeral: true }).catch(() => {});
     }
   }
 });
