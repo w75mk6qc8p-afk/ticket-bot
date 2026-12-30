@@ -26,7 +26,9 @@ const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const GUILD_ID = process.env.GUILD_ID || '';
 const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID || '';
-const BANNER_URL = process.env.BANNER_URL || '';
+const BANNER_URL =
+  process.env.BANNER_URL ||
+  'https://cdn.imagetourls.com/uploads/tyImg/16zExOsVE.jpg';
 
 const SUPPORT_ROLE_ID = '1578785303471198359';
 const CENSORSHIP_ROLE_ID = '1576023829803696201';
@@ -100,12 +102,43 @@ function savePoints(data) {
   writeJson(POINTS_FILE, data);
 }
 
-function loadTickets() {
-  return readJson(TICKETS_FILE, {});
+function normalizeTicketsStore(raw) {
+  if (raw && typeof raw === 'object' && raw.tickets && typeof raw.tickets === 'object') {
+    return {
+      lastNumber: Number(raw.lastNumber) || 0,
+      tickets: raw.tickets,
+    };
+  }
+  return {
+    lastNumber: 0,
+    tickets: raw && typeof raw === 'object' ? raw : {},
+  };
 }
 
-function saveTickets(data) {
-  writeJson(TICKETS_FILE, data);
+function loadTicketsStore() {
+  return normalizeTicketsStore(readJson(TICKETS_FILE, { lastNumber: 0, tickets: {} }));
+}
+
+function saveTicketsStore(store) {
+  writeJson(TICKETS_FILE, {
+    lastNumber: Number(store.lastNumber) || 0,
+    tickets: store.tickets || {},
+  });
+}
+
+function getNextTicketNumber(store) {
+  let maxExisting = Number(store.lastNumber) || 0;
+  for (const meta of Object.values(store.tickets || {})) {
+    const num = Number(meta?.ticketNumber) || 0;
+    if (num > maxExisting) maxExisting = num;
+  }
+  const next = maxExisting + 1;
+  store.lastNumber = next;
+  return next;
+}
+
+function formatTicketNumber(num) {
+  return String(num).padStart(4, '0');
 }
 
 function findBannerPath() {
@@ -163,6 +196,12 @@ function getStaffRolesForType(type) {
   if (type === 'support' && SUPPORT_ROLE_ID) roles.push(SUPPORT_ROLE_ID);
   if (type === 'censorship' && CENSORSHIP_ROLE_ID) roles.push(CENSORSHIP_ROLE_ID);
   return [...new Set(roles)];
+}
+
+function getTicketMeta(channelId) {
+  if (ticketMeta.has(channelId)) return ticketMeta.get(channelId);
+  const store = loadTicketsStore();
+  return store.tickets[channelId] || null;
 }
 
 async function getOrCreateCategory(guild, name, type) {
@@ -242,12 +281,8 @@ function ticketButtons() {
   );
 }
 
-function makeTicketName(prefix, username) {
-  const safe = username
-    .toLowerCase()
-    .replace(/[^a-z0-9-_]/g, '')
-    .slice(0, 70);
-  return `${prefix}-${safe || 'member'}`.slice(0, 90);
+function makeTicketName(prefix, ticketNumber) {
+  return `${prefix}-${formatTicketNumber(ticketNumber)}`.slice(0, 90);
 }
 
 async function registerSlashCommands() {
@@ -317,8 +352,8 @@ async function openTicket(interaction, type) {
     return interaction.editReply('نوع التذكرة غير معروف.');
   }
 
-  const allTickets = loadTickets();
-  const alreadyOpen = Object.values(allTickets).find(
+  const store = loadTicketsStore();
+  const alreadyOpen = Object.values(store.tickets).find(
     t => t.guildId === guild.id && t.openerId === opener.id && t.type === type
   );
 
@@ -328,6 +363,7 @@ async function openTicket(interaction, type) {
     );
   }
 
+  const ticketNumber = getNextTicketNumber(store);
   const category = await getOrCreateCategory(guild, config.category, type);
 
   const overwrites = [
@@ -367,7 +403,7 @@ async function openTicket(interaction, type) {
   }
 
   const channel = await guild.channels.create({
-    name: makeTicketName(config.prefix, opener.username),
+    name: makeTicketName(config.prefix, ticketNumber),
     type: ChannelType.GuildText,
     parent: category.id,
     permissionOverwrites: overwrites,
@@ -376,6 +412,7 @@ async function openTicket(interaction, type) {
   const meta = {
     guildId: guild.id,
     channelId: channel.id,
+    ticketNumber,
     openerId: opener.id,
     type,
     claimedBy: null,
@@ -383,13 +420,16 @@ async function openTicket(interaction, type) {
   };
 
   ticketMeta.set(channel.id, meta);
-  allTickets[channel.id] = meta;
-  saveTickets(allTickets);
+  store.tickets[channel.id] = meta;
+  saveTicketsStore(store);
 
   const file = bannerFile();
+  const formattedNumber = formatTicketNumber(ticketNumber);
   const embed = bannerEmbed(
-    config.title,
-    `تم فتح التذكرة بواسطة ${opener}.\nاضغط **استلام** إذا كنت من الإدارة المختصة، أو **إغلاق التذكرة** لإنهاء الطلب.`,
+    `${config.title} #${formattedNumber}`,
+    `رقم التذكرة: **${formattedNumber}**\n` +
+      `تم فتح التذكرة بواسطة ${opener}.\n` +
+      `اضغط **استلام** إذا كنت من الإدارة المختصة، أو **إغلاق التذكرة** لإنهاء الطلب.`,
     LIGHT_BLUE,
     file ? file.name : null
   );
@@ -406,14 +446,16 @@ async function openTicket(interaction, type) {
     },
   });
 
-  await interaction.editReply(`تم فتح تذكرتك بنجاح: ${channel}`);
+  await interaction.editReply(`تم فتح تذكرتك رقم **${formattedNumber}** بنجاح: ${channel}`);
 }
 
 async function closeTicket(channel, meta, reason, closedBy) {
+  const formattedNumber = meta.ticketNumber ? formatTicketNumber(meta.ticketNumber) : 'غير معروف';
   const embed = new EmbedBuilder()
     .setColor(LIGHT_BLUE)
-    .setTitle('تم إغلاق التذكرة')
+    .setTitle(`تم إغلاق التذكرة #${formattedNumber}`)
     .addFields(
+      { name: 'رقم التذكرة', value: `${formattedNumber}`, inline: true },
       { name: 'صاحب التذكرة', value: `<@${meta.openerId}>`, inline: true },
       { name: 'بواسطة', value: `${closedBy}`, inline: true },
       { name: 'السبب', value: reason || 'لم يتم تحديد سبب', inline: false }
@@ -422,9 +464,9 @@ async function closeTicket(channel, meta, reason, closedBy) {
 
   await channel.send({ embeds: [embed] }).catch(() => {});
 
-  const allTickets = loadTickets();
-  delete allTickets[channel.id];
-  saveTickets(allTickets);
+  const store = loadTicketsStore();
+  delete store.tickets[channel.id];
+  saveTicketsStore(store);
   ticketMeta.delete(channel.id);
 
   setTimeout(() => {
@@ -435,8 +477,9 @@ async function closeTicket(channel, meta, reason, closedBy) {
 client.once('clientReady', async () => {
   console.log(`Logged in as ${client.user.tag}`);
 
-  const saved = loadTickets();
-  for (const [channelId, meta] of Object.entries(saved)) {
+  const store = loadTicketsStore();
+  saveTicketsStore(store);
+  for (const [channelId, meta] of Object.entries(store.tickets)) {
     ticketMeta.set(channelId, meta);
   }
 
@@ -481,7 +524,7 @@ client.on('interactionCreate', async interaction => {
 
     if (interaction.isButton()) {
       if (interaction.customId === 'claim_ticket') {
-        const meta = ticketMeta.get(interaction.channelId) || loadTickets()[interaction.channelId];
+        const meta = getTicketMeta(interaction.channelId);
 
         if (!meta) {
           return interaction.reply({
@@ -514,9 +557,9 @@ client.on('interactionCreate', async interaction => {
         meta.claimedBy = interaction.user.id;
         ticketMeta.set(interaction.channelId, meta);
 
-        const allTickets = loadTickets();
-        allTickets[interaction.channelId] = meta;
-        saveTickets(allTickets);
+        const store = loadTicketsStore();
+        store.tickets[interaction.channelId] = meta;
+        saveTicketsStore(store);
 
         for (const roleId of getStaffRolesForType(meta.type)) {
           await interaction.channel.permissionOverwrites.edit(roleId, {
@@ -553,7 +596,7 @@ client.on('interactionCreate', async interaction => {
       }
 
       if (interaction.customId === 'close_ticket_btn') {
-        const meta = ticketMeta.get(interaction.channelId) || loadTickets()[interaction.channelId];
+        const meta = getTicketMeta(interaction.channelId);
 
         if (!meta) {
           return interaction.reply({
@@ -587,7 +630,7 @@ client.on('interactionCreate', async interaction => {
 
     if (interaction.isModalSubmit()) {
       if (interaction.customId === 'close_ticket_modal') {
-        const meta = ticketMeta.get(interaction.channelId) || loadTickets()[interaction.channelId];
+        const meta = getTicketMeta(interaction.channelId);
 
         if (!meta || !canManageTicket(interaction.member, meta)) {
           return interaction.reply({
