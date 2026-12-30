@@ -72,6 +72,11 @@ const ticketMeta = new Map();
 const openingLocks = new Set();
 let commandsRegistered = false;
 
+let pointsCache = null;
+let logsCache = null;
+let panelsCache = null;
+let ticketsStoreCache = null;
+
 const TICKET_TYPES = {
   support: {
     category: 'Support Ticket 📋',
@@ -96,6 +101,31 @@ const TICKET_TYPES = {
   },
 };
 
+const PARSED_EMOJIS = {
+  support: parseEmoji(EMOJI_SUPPORT),
+  censorship: parseEmoji(EMOJI_CENSORSHIP),
+  partnership: parseEmoji(EMOJI_PARTNERSHIP),
+  claim: parseEmoji(EMOJI_CLAIM),
+};
+
+const STAFF_ROLES_CACHE = {
+  support: buildStaffRoles('support'),
+  censorship: buildStaffRoles('censorship'),
+  partnership: buildStaffRoles('partnership'),
+};
+
+function buildStaffRoles(type) {
+  const roles = [];
+  if (STAFF_ROLE_ID) roles.push(STAFF_ROLE_ID);
+  if (type === 'support' && SUPPORT_ROLE_ID) roles.push(SUPPORT_ROLE_ID);
+  if (type === 'censorship' && CENSORSHIP_ROLE_ID) roles.push(CENSORSHIP_ROLE_ID);
+  return [...new Set(roles)];
+}
+
+function getStaffRolesForType(type) {
+  return STAFF_ROLES_CACHE[type] || STAFF_ROLES_CACHE.partnership;
+}
+
 function parseEmoji(emojiStr) {
   const match = emojiStr.match(/^<(a?):(\w+):(\d+)>$/);
   if (!match) return emojiStr;
@@ -105,7 +135,7 @@ function parseEmoji(emojiStr) {
 function readJson(file, fallback = {}) {
   try {
     if (!fs.existsSync(file)) {
-      fs.writeFileSync(file, JSON.stringify(fallback, null, 2), 'utf8');
+      writeJson(file, fallback);
       return fallback;
     }
     const raw = fs.readFileSync(file, 'utf8').trim();
@@ -117,47 +147,58 @@ function readJson(file, fallback = {}) {
 }
 
 function writeJson(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
+  const tmpFile = `${file}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpFile, file);
 }
 
 function loadPoints() {
-  return readJson(POINTS_FILE, {});
+  if (!pointsCache) pointsCache = readJson(POINTS_FILE, {});
+  return pointsCache;
 }
 
 function savePoints(data) {
+  pointsCache = data;
   writeJson(POINTS_FILE, data);
 }
 
 function loadLogsConfig() {
-  const raw = readJson(LOGS_FILE, {});
-  return {
-    system: raw.system || null,
-    tickets: raw.tickets || null,
-    points: raw.points || null,
-  };
+  if (!logsCache) {
+    const raw = readJson(LOGS_FILE, {});
+    logsCache = {
+      system: raw.system || null,
+      tickets: raw.tickets || null,
+      points: raw.points || null,
+    };
+  }
+  return logsCache;
 }
 
 function saveLogsConfig(cfg) {
-  writeJson(LOGS_FILE, {
+  logsCache = {
     system: cfg.system || null,
     tickets: cfg.tickets || null,
     points: cfg.points || null,
-  });
+  };
+  writeJson(LOGS_FILE, logsCache);
 }
 
 function loadPanels() {
-  const raw = readJson(PANEL_FILE, {});
-  return raw && typeof raw === 'object' ? raw : {};
+  if (!panelsCache) {
+    const raw = readJson(PANEL_FILE, {});
+    panelsCache = raw && typeof raw === 'object' ? raw : {};
+  }
+  return panelsCache;
 }
 
 function savePanels(data) {
+  panelsCache = data;
   writeJson(PANEL_FILE, data);
 }
 
 async function sendLog(guild, type, embed) {
   if (!guild) return;
-  const cfg = loadLogsConfig();
-  const channelId = cfg[type];
+  const channelId = loadLogsConfig()[type];
   if (!channelId) return;
 
   const channel =
@@ -182,14 +223,20 @@ function normalizeTicketsStore(raw) {
 }
 
 function loadTicketsStore() {
-  return normalizeTicketsStore(readJson(TICKETS_FILE, { lastNumber: 0, tickets: {} }));
+  if (!ticketsStoreCache) {
+    ticketsStoreCache = normalizeTicketsStore(
+      readJson(TICKETS_FILE, { lastNumber: 0, tickets: {} })
+    );
+  }
+  return ticketsStoreCache;
 }
 
 function saveTicketsStore(store) {
-  writeJson(TICKETS_FILE, {
+  ticketsStoreCache = {
     lastNumber: Number(store.lastNumber) || 0,
     tickets: store.tickets || {},
-  });
+  };
+  writeJson(TICKETS_FILE, ticketsStoreCache);
 }
 
 function getNextTicketNumber(store) {
@@ -264,25 +311,18 @@ function canManageTicket(member, meta) {
   );
 }
 
-function getStaffRolesForType(type) {
-  const roles = [];
-  if (STAFF_ROLE_ID) roles.push(STAFF_ROLE_ID);
-  if (type === 'support' && SUPPORT_ROLE_ID) roles.push(SUPPORT_ROLE_ID);
-  if (type === 'censorship' && CENSORSHIP_ROLE_ID) roles.push(CENSORSHIP_ROLE_ID);
-  return [...new Set(roles)];
-}
-
 function getTicketMeta(channelId) {
   if (ticketMeta.has(channelId)) return ticketMeta.get(channelId);
-  const store = loadTicketsStore();
-  return store.tickets[channelId] || null;
+  const meta = loadTicketsStore().tickets[channelId] || null;
+  if (meta) ticketMeta.set(channelId, meta);
+  return meta;
 }
 
 async function getOrCreateCategory(guild, name, type) {
-  let category = guild.channels.cache.find(
+  const existing = guild.channels.cache.find(
     ch => ch.type === ChannelType.GuildCategory && ch.name === name
   );
-  if (category) return category;
+  if (existing) return existing;
 
   const overwrites = [
     {
@@ -327,15 +367,15 @@ function ticketTypeMenu(nonce = '') {
         new StringSelectMenuOptionBuilder()
           .setLabel('الدعم الفني')
           .setValue('support')
-          .setEmoji(parseEmoji(EMOJI_SUPPORT)),
+          .setEmoji(PARSED_EMOJIS.support),
         new StringSelectMenuOptionBuilder()
           .setLabel('طلب رقابي')
           .setValue('censorship')
-          .setEmoji(parseEmoji(EMOJI_CENSORSHIP)),
+          .setEmoji(PARSED_EMOJIS.censorship),
         new StringSelectMenuOptionBuilder()
           .setLabel('طلب شراكة أو إعلان')
           .setValue('partnership')
-          .setEmoji(parseEmoji(EMOJI_PARTNERSHIP)),
+          .setEmoji(PARSED_EMOJIS.partnership),
         new StringSelectMenuOptionBuilder()
           .setLabel('ريست القائمة')
           .setValue('reset_menu')
@@ -349,7 +389,7 @@ function ticketButtons() {
     new ButtonBuilder()
       .setCustomId('claim_ticket')
       .setLabel('استلام')
-      .setEmoji(parseEmoji(EMOJI_CLAIM))
+      .setEmoji(PARSED_EMOJIS.claim)
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder()
       .setCustomId('close_ticket_btn')
@@ -369,7 +409,9 @@ async function syncSavedPanels() {
 
   for (const [guildId, info] of Object.entries(panels)) {
     if (!info?.channelId || !info?.messageId) continue;
-    const guild = client.guilds.cache.get(guildId) || (await client.guilds.fetch(guildId).catch(() => null));
+    const guild =
+      client.guilds.cache.get(guildId) ||
+      (await client.guilds.fetch(guildId).catch(() => null));
     if (!guild) continue;
 
     const channel =
@@ -384,15 +426,13 @@ async function syncSavedPanels() {
       continue;
     }
 
-    const file = bannerFile();
     const nonce = Date.now().toString(36);
-    const embed = bannerEmbed('\u200b', null, LIGHT_BLUE, file ? file.name : null);
+    const embed = bannerEmbed('\u200b', null, LIGHT_BLUE, null);
 
     await message
       .edit({
         embeds: [embed],
         components: [ticketTypeMenu(nonce)],
-        files: file ? [file] : [],
       })
       .catch(() => {});
   }
@@ -625,7 +665,7 @@ async function openTicket(interaction, type) {
       }
     }
 
-    await sendLog(
+    void sendLog(
       guild,
       'tickets',
       new EmbedBuilder()
@@ -659,7 +699,7 @@ async function closeTicket(channel, meta, closedBy) {
 
   await channel.send({ embeds: [embed] }).catch(() => {});
 
-  await sendLog(
+  void sendLog(
     channel.guild,
     'tickets',
     new EmbedBuilder()
@@ -687,7 +727,6 @@ client.once('clientReady', async () => {
   console.log(`Logged in as ${client.user.tag}`);
 
   const store = loadTicketsStore();
-  saveTicketsStore(store);
   for (const [channelId, meta] of Object.entries(store.tickets)) {
     ticketMeta.set(channelId, meta);
   }
@@ -726,7 +765,7 @@ client.on('interactionCreate', async interaction => {
           savePanels(panels);
         }
 
-        await sendLog(
+        void sendLog(
           interaction.guild,
           'system',
           new EmbedBuilder()
@@ -748,7 +787,6 @@ client.on('interactionCreate', async interaction => {
 
         return interaction.reply({
           content: `نقاط ${target}: **${points[target.id] || 0}**`,
-          flags: MessageFlags.Ephemeral,
         });
       }
 
@@ -777,7 +815,7 @@ client.on('interactionCreate', async interaction => {
 
         const actionLabel = sub === 'add' ? 'إضافة' : 'خصم';
 
-        await sendLog(
+        void sendLog(
           interaction.guild,
           'points',
           new EmbedBuilder()
@@ -816,7 +854,7 @@ client.on('interactionCreate', async interaction => {
         cfg[info.key] = channel.id;
         saveLogsConfig(cfg);
 
-        await sendLog(
+        void sendLog(
           interaction.guild,
           'system',
           new EmbedBuilder()
@@ -838,7 +876,10 @@ client.on('interactionCreate', async interaction => {
     }
 
     if (interaction.isStringSelectMenu()) {
-      if (interaction.customId === 'ticket_type_menu' || interaction.customId.startsWith('ticket_type_menu:')) {
+      if (
+        interaction.customId === 'ticket_type_menu' ||
+        interaction.customId.startsWith('ticket_type_menu:')
+      ) {
         const selected = interaction.values[0];
         const nonce = Date.now().toString(36);
 
@@ -849,7 +890,7 @@ client.on('interactionCreate', async interaction => {
           return;
         }
 
-        await interaction.message
+        void interaction.message
           .edit({ components: [ticketTypeMenu(nonce)] })
           .catch(() => {});
 
@@ -896,33 +937,41 @@ client.on('interactionCreate', async interaction => {
         store.tickets[interaction.channelId] = meta;
         saveTicketsStore(store);
 
-        for (const roleId of getStaffRolesForType(meta.type)) {
-          await interaction.channel.permissionOverwrites.edit(roleId, {
-            SendMessages: false,
-          }).catch(() => {});
-        }
+        const rolePermTasks = getStaffRolesForType(meta.type).map(roleId =>
+          interaction.channel.permissionOverwrites
+            .edit(roleId, { SendMessages: false })
+            .catch(() => {})
+        );
 
-        await interaction.channel.permissionOverwrites.edit(interaction.user.id, {
-          ViewChannel: true,
-          SendMessages: true,
-          ReadMessageHistory: true,
-          AttachFiles: true,
-        }).catch(() => {});
-
-        await interaction.channel.permissionOverwrites.edit(meta.openerId, {
-          ViewChannel: true,
-          SendMessages: true,
-          ReadMessageHistory: true,
-          AttachFiles: true,
-        }).catch(() => {});
+        await Promise.all([
+          ...rolePermTasks,
+          interaction.channel.permissionOverwrites
+            .edit(interaction.user.id, {
+              ViewChannel: true,
+              SendMessages: true,
+              ReadMessageHistory: true,
+              AttachFiles: true,
+            })
+            .catch(() => {}),
+          interaction.channel.permissionOverwrites
+            .edit(meta.openerId, {
+              ViewChannel: true,
+              SendMessages: true,
+              ReadMessageHistory: true,
+              AttachFiles: true,
+            })
+            .catch(() => {}),
+        ]);
 
         const points = loadPoints();
         points[interaction.user.id] = (points[interaction.user.id] || 0) + 1;
         savePoints(points);
 
-        const formattedNumber = meta.ticketNumber ? formatTicketNumber(meta.ticketNumber) : 'غير معروف';
+        const formattedNumber = meta.ticketNumber
+          ? formatTicketNumber(meta.ticketNumber)
+          : 'غير معروف';
 
-        await sendLog(
+        void sendLog(
           interaction.guild,
           'tickets',
           new EmbedBuilder()
@@ -936,7 +985,7 @@ client.on('interactionCreate', async interaction => {
             .setTimestamp()
         );
 
-        await sendLog(
+        void sendLog(
           interaction.guild,
           'points',
           new EmbedBuilder()
@@ -989,7 +1038,7 @@ client.on('interactionCreate', async interaction => {
   } catch (err) {
     console.error('Interaction error:', err);
 
-    await sendLog(
+    void sendLog(
       interaction.guild,
       'system',
       new EmbedBuilder()
@@ -1004,7 +1053,9 @@ client.on('interactionCreate', async interaction => {
       if (interaction.deferred) {
         await interaction.editReply(message).catch(() => {});
       } else if (!interaction.replied) {
-        await interaction.reply({ content: message, flags: MessageFlags.Ephemeral }).catch(() => {});
+        await interaction
+          .reply({ content: message, flags: MessageFlags.Ephemeral })
+          .catch(() => {});
       }
     }
   }
