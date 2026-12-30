@@ -49,6 +49,7 @@ const BANNER_FILES = [
 const POINTS_FILE = path.join(__dirname, 'points.json');
 const TICKETS_FILE = path.join(__dirname, 'tickets.json');
 const LOGS_FILE = path.join(__dirname, 'logs.json');
+const PANEL_FILE = path.join(__dirname, 'panel.json');
 
 if (!TOKEN || !CLIENT_ID) {
   console.error('Missing DISCORD_TOKEN or CLIENT_ID in environment variables.');
@@ -142,6 +143,15 @@ function saveLogsConfig(cfg) {
     tickets: cfg.tickets || null,
     points: cfg.points || null,
   });
+}
+
+function loadPanels() {
+  const raw = readJson(PANEL_FILE, {});
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+function savePanels(data) {
+  writeJson(PANEL_FILE, data);
 }
 
 async function sendLog(guild, type, embed) {
@@ -325,18 +335,12 @@ function ticketTypeMenu(nonce = '') {
         new StringSelectMenuOptionBuilder()
           .setLabel('طلب شراكة أو إعلان')
           .setValue('partnership')
-          .setEmoji(parseEmoji(EMOJI_PARTNERSHIP))
+          .setEmoji(parseEmoji(EMOJI_PARTNERSHIP)),
+        new StringSelectMenuOptionBuilder()
+          .setLabel('ريست القائمة')
+          .setValue('reset_menu')
+          .setEmoji('🔄')
       )
-  );
-}
-
-function panelResetRow() {
-  return new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('reset_menu_btn')
-      .setLabel('ريست اللوحة')
-      .setEmoji('🔄')
-      .setStyle(ButtonStyle.Secondary)
   );
 }
 
@@ -362,6 +366,43 @@ function ticketButtons() {
 
 function makeTicketName(prefix, ticketNumber) {
   return `${prefix}-${formatTicketNumber(ticketNumber)}`.slice(0, 90);
+}
+
+async function syncSavedPanels() {
+  const panels = loadPanels();
+  let changed = false;
+
+  for (const [guildId, info] of Object.entries(panels)) {
+    if (!info?.channelId || !info?.messageId) continue;
+    const guild = client.guilds.cache.get(guildId) || (await client.guilds.fetch(guildId).catch(() => null));
+    if (!guild) continue;
+
+    const channel =
+      guild.channels.cache.get(info.channelId) ||
+      (await guild.channels.fetch(info.channelId).catch(() => null));
+    if (!channel || !channel.isTextBased()) continue;
+
+    const message = await channel.messages.fetch(info.messageId).catch(() => null);
+    if (!message) {
+      delete panels[guildId];
+      changed = true;
+      continue;
+    }
+
+    const file = bannerFile();
+    const nonce = Date.now().toString(36);
+    const embed = bannerEmbed('\u200b', null, LIGHT_BLUE, file ? file.name : null);
+
+    await message
+      .edit({
+        embeds: [embed],
+        components: [ticketTypeMenu(nonce)],
+        files: file ? [file] : [],
+      })
+      .catch(() => {});
+  }
+
+  if (changed) savePanels(panels);
 }
 
 async function registerSlashCommands() {
@@ -737,6 +778,10 @@ client.once('clientReady', async () => {
   } catch (err) {
     console.error('Command registration failed:', err);
   }
+
+  await syncSavedPanels().catch(err => {
+    console.error('Panel sync failed:', err);
+  });
 });
 
 client.on('interactionCreate', async interaction => {
@@ -746,6 +791,21 @@ client.on('interactionCreate', async interaction => {
         await interaction.deferReply();
         const file = bannerFile();
         const embed = bannerEmbed('\u200b', null, LIGHT_BLUE, file ? file.name : null);
+
+        const sent = await interaction.editReply({
+          embeds: [embed],
+          components: [ticketTypeMenu()],
+          files: file ? [file] : [],
+        });
+
+        if (interaction.guildId && sent?.id) {
+          const panels = loadPanels();
+          panels[interaction.guildId] = {
+            channelId: interaction.channelId,
+            messageId: sent.id,
+          };
+          savePanels(panels);
+        }
 
         await sendLog(
           interaction.guild,
@@ -760,11 +820,7 @@ client.on('interactionCreate', async interaction => {
             .setTimestamp()
         );
 
-        return interaction.editReply({
-          embeds: [embed],
-          components: [ticketTypeMenu(), panelResetRow()],
-          files: file ? [file] : [],
-        });
+        return;
       }
 
       if (interaction.commandName === 'points') {
@@ -867,8 +923,15 @@ client.on('interactionCreate', async interaction => {
         const selected = interaction.values[0];
         const nonce = Date.now().toString(36);
 
+        if (selected === 'reset_menu') {
+          await interaction.update({
+            components: [ticketTypeMenu(nonce)],
+          });
+          return;
+        }
+
         await interaction.message
-          .edit({ components: [ticketTypeMenu(nonce), panelResetRow()] })
+          .edit({ components: [ticketTypeMenu(nonce)] })
           .catch(() => {});
 
         return openTicket(interaction, selected);
@@ -876,14 +939,6 @@ client.on('interactionCreate', async interaction => {
     }
 
     if (interaction.isButton()) {
-      if (interaction.customId === 'reset_menu_btn') {
-        const nonce = Date.now().toString(36);
-        await interaction.update({
-          components: [ticketTypeMenu(nonce), panelResetRow()],
-        });
-        return;
-      }
-
       if (interaction.customId === 'claim_ticket') {
         const meta = getTicketMeta(interaction.channelId);
 
