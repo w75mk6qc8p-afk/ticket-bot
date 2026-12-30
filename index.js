@@ -68,6 +68,7 @@ const client = new Client({
 });
 
 const ticketMeta = new Map();
+const openingLocks = new Set();
 let commandsRegistered = false;
 
 const TICKET_TYPES = {
@@ -307,10 +308,10 @@ async function getOrCreateCategory(guild, name, type) {
   });
 }
 
-function ticketTypeMenu() {
+function ticketTypeMenu(nonce = '') {
   return new ActionRowBuilder().addComponents(
     new StringSelectMenuBuilder()
-      .setCustomId('ticket_type_menu')
+      .setCustomId(nonce ? `ticket_type_menu:${nonce}` : 'ticket_type_menu')
       .setPlaceholder('اختر خيار التذكرة')
       .addOptions(
         new StringSelectMenuOptionBuilder()
@@ -326,6 +327,16 @@ function ticketTypeMenu() {
           .setValue('partnership')
           .setEmoji(parseEmoji(EMOJI_PARTNERSHIP))
       )
+  );
+}
+
+function panelResetRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('reset_menu_btn')
+      .setLabel('ريست اللوحة')
+      .setEmoji('🔄')
+      .setStyle(ButtonStyle.Secondary)
   );
 }
 
@@ -457,135 +468,145 @@ async function openTicket(interaction, type) {
 
   const guild = interaction.guild;
   const opener = interaction.user;
+  const lockKey = `${guild.id}:${opener.id}:${type}`;
 
-  const config = TICKET_TYPES[type];
-  if (!config) {
-    return interaction.editReply('نوع التذكرة غير معروف.');
+  if (openingLocks.has(lockKey)) {
+    return interaction.editReply('جاري فتح التذكرة بالفعل، انتظر لحظة...');
   }
-
-  const store = loadTicketsStore();
-  const alreadyOpen = Object.values(store.tickets).find(
-    t => t.guildId === guild.id && t.openerId === opener.id && t.type === type
-  );
-
-  if (alreadyOpen && guild.channels.cache.has(alreadyOpen.channelId)) {
-    return interaction.editReply(
-      `لديك تذكرة مفتوحة من هذا النوع بالفعل: <#${alreadyOpen.channelId}>`
-    );
-  }
-
-  const ticketNumber = getNextTicketNumber(store);
-  const category = await getOrCreateCategory(guild, config.category, type);
-
-  const overwrites = [
-    {
-      id: guild.roles.everyone.id,
-      deny: [PermissionFlagsBits.ViewChannel],
-    },
-    {
-      id: opener.id,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-        PermissionFlagsBits.AttachFiles,
-      ],
-    },
-    {
-      id: client.user.id,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-        PermissionFlagsBits.ManageChannels,
-      ],
-    },
-  ];
-
-  for (const roleId of getStaffRolesForType(type)) {
-    overwrites.push({
-      id: roleId,
-      allow: [
-        PermissionFlagsBits.ViewChannel,
-        PermissionFlagsBits.SendMessages,
-        PermissionFlagsBits.ReadMessageHistory,
-      ],
-    });
-  }
-
-  const channel = await guild.channels.create({
-    name: makeTicketName(config.prefix, ticketNumber),
-    type: ChannelType.GuildText,
-    parent: category.id,
-    permissionOverwrites: overwrites,
-  });
-
-  const meta = {
-    guildId: guild.id,
-    channelId: channel.id,
-    ticketNumber,
-    openerId: opener.id,
-    type,
-    claimedBy: null,
-    openedAt: Date.now(),
-  };
-
-  ticketMeta.set(channel.id, meta);
-  store.tickets[channel.id] = meta;
-  saveTicketsStore(store);
-
-  const file = bannerFile();
-  const formattedNumber = formatTicketNumber(ticketNumber);
-  const embed = bannerEmbed(
-    `${config.title} #${formattedNumber}`,
-    `رقم التذكرة: **${formattedNumber}**\n` +
-      `تم فتح التذكرة بواسطة ${opener}.\n` +
-      `اضغط **استلام** إذا كنت من الإدارة المختصة، **ريست** لإعادة تهيئة الأزرار، أو **إغلاق التذكرة** لإنهاء الطلب.`,
-    LIGHT_BLUE,
-    file ? file.name : null
-  );
-
-  const payload = {
-    content: `${opener} ${config.mention}`.trim(),
-    embeds: [embed],
-    components: [ticketButtons()],
-    files: file ? [file] : [],
-    allowedMentions: {
-      users: [opener.id],
-      roles: config.role ? [config.role] : [],
-      parse: type === 'partnership' ? ['everyone'] : [],
-    },
-  };
+  openingLocks.add(lockKey);
 
   try {
-    await channel.send(payload);
-  } catch (err) {
-    if (type === 'partnership') {
-      await channel.send({
-        ...payload,
-        content: `${opener}`,
-        allowedMentions: { users: [opener.id], roles: [], parse: [] },
-      });
-    } else {
-      throw err;
+    const config = TICKET_TYPES[type];
+    if (!config) {
+      return interaction.editReply('نوع التذكرة غير معروف.');
     }
+
+    const store = loadTicketsStore();
+    const alreadyOpen = Object.values(store.tickets).find(
+      t => t.guildId === guild.id && t.openerId === opener.id && t.type === type
+    );
+
+    if (alreadyOpen && guild.channels.cache.has(alreadyOpen.channelId)) {
+      return interaction.editReply(
+        `لديك تذكرة مفتوحة من هذا النوع بالفعل: <#${alreadyOpen.channelId}>`
+      );
+    }
+
+    const ticketNumber = getNextTicketNumber(store);
+    const category = await getOrCreateCategory(guild, config.category, type);
+
+    const overwrites = [
+      {
+        id: guild.roles.everyone.id,
+        deny: [PermissionFlagsBits.ViewChannel],
+      },
+      {
+        id: opener.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.AttachFiles,
+        ],
+      },
+      {
+        id: client.user.id,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.ManageChannels,
+        ],
+      },
+    ];
+
+    for (const roleId of getStaffRolesForType(type)) {
+      overwrites.push({
+        id: roleId,
+        allow: [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.ReadMessageHistory,
+        ],
+      });
+    }
+
+    const channel = await guild.channels.create({
+      name: makeTicketName(config.prefix, ticketNumber),
+      type: ChannelType.GuildText,
+      parent: category.id,
+      permissionOverwrites: overwrites,
+    });
+
+    const meta = {
+      guildId: guild.id,
+      channelId: channel.id,
+      ticketNumber,
+      openerId: opener.id,
+      type,
+      claimedBy: null,
+      openedAt: Date.now(),
+    };
+
+    ticketMeta.set(channel.id, meta);
+    store.tickets[channel.id] = meta;
+    saveTicketsStore(store);
+
+    const file = bannerFile();
+    const formattedNumber = formatTicketNumber(ticketNumber);
+    const embed = bannerEmbed(
+      `${config.title} #${formattedNumber}`,
+      `رقم التذكرة: **${formattedNumber}**\n` +
+        `تم فتح التذكرة بواسطة ${opener}.\n` +
+        `اضغط **استلام** إذا كنت من الإدارة المختصة، **ريست** لإعادة تهيئة الأزرار، أو **إغلاق التذكرة** لإنهاء الطلب.`,
+      LIGHT_BLUE,
+      file ? file.name : null
+    );
+
+    const payload = {
+      content: `${opener} ${config.mention}`.trim(),
+      embeds: [embed],
+      components: [ticketButtons()],
+      files: file ? [file] : [],
+      allowedMentions: {
+        users: [opener.id],
+        roles: config.role ? [config.role] : [],
+        parse: type === 'partnership' ? ['everyone'] : [],
+      },
+    };
+
+    try {
+      await channel.send(payload);
+    } catch (err) {
+      if (type === 'partnership') {
+        await channel.send({
+          ...payload,
+          content: `${opener}`,
+          allowedMentions: { users: [opener.id], roles: [], parse: [] },
+        });
+      } else {
+        throw err;
+      }
+    }
+
+    await sendLog(
+      guild,
+      'tickets',
+      new EmbedBuilder()
+        .setColor(LIGHT_BLUE)
+        .setTitle(`فتح تذكرة #${formattedNumber}`)
+        .addFields(
+          { name: 'النوع', value: config.title, inline: true },
+          { name: 'صاحب التذكرة', value: `${opener}`, inline: true },
+          { name: 'الروم', value: `${channel}`, inline: true }
+        )
+        .setTimestamp()
+    );
+
+    await interaction.editReply(`تم فتح تذكرتك رقم **${formattedNumber}** بنجاح: ${channel}`);
+  } finally {
+    openingLocks.delete(lockKey);
   }
-
-  await sendLog(
-    guild,
-    'tickets',
-    new EmbedBuilder()
-      .setColor(LIGHT_BLUE)
-      .setTitle(`فتح تذكرة #${formattedNumber}`)
-      .addFields(
-        { name: 'النوع', value: config.title, inline: true },
-        { name: 'صاحب التذكرة', value: `${opener}`, inline: true },
-        { name: 'الروم', value: `${channel}`, inline: true }
-      )
-      .setTimestamp()
-  );
-
-  await interaction.editReply(`تم فتح تذكرتك رقم **${formattedNumber}** بنجاح: ${channel}`);
 }
 
 async function resetTicket(interaction, meta) {
@@ -741,7 +762,7 @@ client.on('interactionCreate', async interaction => {
 
         return interaction.editReply({
           embeds: [embed],
-          components: [ticketTypeMenu()],
+          components: [ticketTypeMenu(), panelResetRow()],
           files: file ? [file] : [],
         });
       }
@@ -842,12 +863,27 @@ client.on('interactionCreate', async interaction => {
     }
 
     if (interaction.isStringSelectMenu()) {
-      if (interaction.customId === 'ticket_type_menu') {
-        return openTicket(interaction, interaction.values[0]);
+      if (interaction.customId === 'ticket_type_menu' || interaction.customId.startsWith('ticket_type_menu:')) {
+        const selected = interaction.values[0];
+        const nonce = Date.now().toString(36);
+
+        await interaction.message
+          .edit({ components: [ticketTypeMenu(nonce), panelResetRow()] })
+          .catch(() => {});
+
+        return openTicket(interaction, selected);
       }
     }
 
     if (interaction.isButton()) {
+      if (interaction.customId === 'reset_menu_btn') {
+        const nonce = Date.now().toString(36);
+        await interaction.update({
+          components: [ticketTypeMenu(nonce), panelResetRow()],
+        });
+        return;
+      }
+
       if (interaction.customId === 'claim_ticket') {
         const meta = getTicketMeta(interaction.channelId);
 
