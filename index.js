@@ -16,9 +16,6 @@ const {
   StringSelectMenuOptionBuilder,
   EmbedBuilder,
   AttachmentBuilder,
-  ModalBuilder,
-  TextInputBuilder,
-  TextInputStyle,
   MessageFlags,
 } = require('discord.js');
 
@@ -26,6 +23,8 @@ const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
 const GUILD_ID = process.env.GUILD_ID || '';
 const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID || '';
+const HIGH_MANAGEMENT_ROLE_ID = process.env.HIGH_MANAGEMENT_ROLE_ID || '';
+const HIGH_MANAGEMENT_ROLE_NAME = '𝟳𝗥𝗧 | 𝗛𝗶𝗴𝗵 𝗠𝗮𝗻𝗮𝗴𝗲𝗺𝗲𝗻𝘁';
 const BANNER_URL =
   process.env.BANNER_URL ||
   'https://cdn.imagetourls.com/uploads/tyImg/16zExOsVE.jpg';
@@ -64,7 +63,7 @@ process.on('uncaughtException', err => {
 });
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
 });
 
 const ticketMeta = new Map();
@@ -162,6 +161,14 @@ function bannerEmbed(title = null, description = null, color = LIGHT_BLUE, attac
     embed.setImage(BANNER_URL);
   }
   return embed;
+}
+
+function hasHighManagementRole(member) {
+  if (!member) return false;
+  if (HIGH_MANAGEMENT_ROLE_ID && member.roles.cache.has(HIGH_MANAGEMENT_ROLE_ID)) {
+    return true;
+  }
+  return member.roles.cache.some(role => role.name === HIGH_MANAGEMENT_ROLE_NAME);
 }
 
 function isUpperStaff(member) {
@@ -301,6 +308,40 @@ async function registerSlashCommands() {
           .setName('user')
           .setDescription('الإداري (اختياري)')
           .setRequired(false)
+      ),
+    new SlashCommandBuilder()
+      .setName('manage-points')
+      .setDescription('إضافة أو خصم نقاط إداري (High Management فقط)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+      .addSubcommand(sub =>
+        sub
+          .setName('add')
+          .setDescription('إضافة نقاط لإداري')
+          .addUserOption(opt =>
+            opt.setName('user').setDescription('الإداري').setRequired(true)
+          )
+          .addIntegerOption(opt =>
+            opt
+              .setName('amount')
+              .setDescription('عدد النقاط')
+              .setMinValue(1)
+              .setRequired(true)
+          )
+      )
+      .addSubcommand(sub =>
+        sub
+          .setName('remove')
+          .setDescription('خصم نقاط من إداري')
+          .addUserOption(opt =>
+            opt.setName('user').setDescription('الإداري').setRequired(true)
+          )
+          .addIntegerOption(opt =>
+            opt
+              .setName('amount')
+              .setDescription('عدد النقاط')
+              .setMinValue(1)
+              .setRequired(true)
+          )
       ),
   ].map(cmd => cmd.toJSON());
 
@@ -449,7 +490,7 @@ async function openTicket(interaction, type) {
   await interaction.editReply(`تم فتح تذكرتك رقم **${formattedNumber}** بنجاح: ${channel}`);
 }
 
-async function closeTicket(channel, meta, reason, closedBy) {
+async function closeTicket(channel, meta, closedBy) {
   const formattedNumber = meta.ticketNumber ? formatTicketNumber(meta.ticketNumber) : 'غير معروف';
   const embed = new EmbedBuilder()
     .setColor(LIGHT_BLUE)
@@ -457,8 +498,7 @@ async function closeTicket(channel, meta, reason, closedBy) {
     .addFields(
       { name: 'رقم التذكرة', value: `${formattedNumber}`, inline: true },
       { name: 'صاحب التذكرة', value: `<@${meta.openerId}>`, inline: true },
-      { name: 'بواسطة', value: `${closedBy}`, inline: true },
-      { name: 'السبب', value: reason || 'لم يتم تحديد سبب', inline: false }
+      { name: 'بواسطة', value: `${closedBy}`, inline: true }
     )
     .setTimestamp();
 
@@ -511,6 +551,36 @@ client.on('interactionCreate', async interaction => {
 
         return interaction.reply({
           content: `نقاط ${target}: **${points[target.id] || 0}**`,
+          flags: MessageFlags.Ephemeral,
+        });
+      }
+
+      if (interaction.commandName === 'manage-points') {
+        const member =
+          interaction.member ||
+          (await interaction.guild?.members.fetch(interaction.user.id).catch(() => null));
+
+        if (!hasHighManagementRole(member)) {
+          return interaction.reply({
+            content: `هذا الأمر مخصص لرتبة **${HIGH_MANAGEMENT_ROLE_NAME}** فقط.`,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+
+        const sub = interaction.options.getSubcommand();
+        const target = interaction.options.getUser('user', true);
+        const amount = interaction.options.getInteger('amount', true);
+
+        const points = loadPoints();
+        const current = Number(points[target.id]) || 0;
+        const next = sub === 'add' ? current + amount : Math.max(0, current - amount);
+
+        points[target.id] = next;
+        savePoints(points);
+
+        const actionLabel = sub === 'add' ? 'إضافة' : 'خصم';
+        return interaction.reply({
+          content: `تم ${actionLabel} **${amount}** نقطة ${sub === 'add' ? 'لـ' : 'من'} ${target}. الرصيد الحالي: **${next}**`,
           flags: MessageFlags.Ephemeral,
         });
       }
@@ -612,41 +682,12 @@ client.on('interactionCreate', async interaction => {
           });
         }
 
-        const modal = new ModalBuilder()
-          .setCustomId('close_ticket_modal')
-          .setTitle('إغلاق التذكرة');
-
-        const input = new TextInputBuilder()
-          .setCustomId('close_reason')
-          .setLabel('سبب الإغلاق (اختياري)')
-          .setStyle(TextInputStyle.Paragraph)
-          .setRequired(false)
-          .setMaxLength(500);
-
-        modal.addComponents(new ActionRowBuilder().addComponents(input));
-        return interaction.showModal(modal);
-      }
-    }
-
-    if (interaction.isModalSubmit()) {
-      if (interaction.customId === 'close_ticket_modal') {
-        const meta = getTicketMeta(interaction.channelId);
-
-        if (!meta || !canManageTicket(interaction.member, meta)) {
-          return interaction.reply({
-            content: 'لا تملك صلاحية إغلاق هذه التذكرة.',
-            flags: MessageFlags.Ephemeral,
-          });
-        }
-
-        const reason = interaction.fields.getTextInputValue('close_reason') || 'لم يتم تحديد سبب';
-
         await interaction.reply({
           content: 'سيتم إغلاق التذكرة خلال 4 ثوانٍ...',
           flags: MessageFlags.Ephemeral,
         });
 
-        await closeTicket(interaction.channel, meta, reason, interaction.user);
+        await closeTicket(interaction.channel, meta, interaction.user);
       }
     }
   } catch (err) {
