@@ -61,6 +61,12 @@ const client = new Client({
 const ticketMeta = new Map();
 let commandsRegistered = false;
 
+function parseEmoji(emojiStr) {
+  const match = emojiStr.match(/^<(a?):(\w+):(\d+)>$/);
+  if (!match) return emojiStr;
+  return { animated: Boolean(match[1]), name: match[2], id: match[3] };
+}
+
 function readJson(file, fallback = {}) {
   try {
     if (!fs.existsSync(file)) {
@@ -193,19 +199,16 @@ function ticketTypeMenu() {
       .addOptions(
         new StringSelectMenuOptionBuilder()
           .setLabel('الدعم الفني')
-          .setDescription('افتح تذكرة للدعم الفني')
           .setValue('support')
-          .setEmoji(EMOJI_SUPPORT),
+          .setEmoji(parseEmoji(EMOJI_SUPPORT)),
         new StringSelectMenuOptionBuilder()
           .setLabel('طلب رقابي')
-          .setDescription('افتح تذكرة للرقابة')
           .setValue('censorship')
-          .setEmoji(EMOJI_CENSORSHIP),
+          .setEmoji(parseEmoji(EMOJI_CENSORSHIP)),
         new StringSelectMenuOptionBuilder()
           .setLabel('طلب شراكة أو إعلان')
-          .setDescription('طلبات الشراكة والإعلانات')
           .setValue('partnership')
-          .setEmoji(EMOJI_PARTNERSHIP)
+          .setEmoji(parseEmoji(EMOJI_PARTNERSHIP))
       )
   );
 }
@@ -215,7 +218,7 @@ function ticketButtons() {
     new ButtonBuilder()
       .setCustomId('claim_ticket')
       .setLabel('استلام')
-      .setEmoji(EMOJI_CLAIM)
+      .setEmoji(parseEmoji(EMOJI_CLAIM))
       .setStyle(ButtonStyle.Success),
     new ButtonBuilder()
       .setCustomId('close_ticket_btn')
@@ -437,7 +440,8 @@ client.on('interactionCreate', async interaction => {
         const files = bannerFile();
 
         return interaction.editReply({
-          embeds: [bannerEmbed(null, null, LIGHT_BLUE)],
+          content: files ? undefined : 'ملف banner.jpg غير موجود.',
+          embeds: files ? [bannerEmbed('\u200b', null, LIGHT_BLUE)] : [],
           components: [ticketTypeMenu()],
           files: files ? [files] : [],
         });
