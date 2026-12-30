@@ -545,8 +545,8 @@ async function openTicket(interaction, type) {
     file ? file.name : null
   );
 
-  await channel.send({
-    content: `${opener} ${config.mention}`,
+  const payload = {
+    content: `${opener} ${config.mention}`.trim(),
     embeds: [embed],
     components: [ticketButtons()],
     files: file ? [file] : [],
@@ -555,7 +555,21 @@ async function openTicket(interaction, type) {
       roles: config.role ? [config.role] : [],
       parse: type === 'partnership' ? ['everyone'] : [],
     },
-  });
+  };
+
+  try {
+    await channel.send(payload);
+  } catch (err) {
+    if (type === 'partnership') {
+      await channel.send({
+        ...payload,
+        content: `${opener}`,
+        allowedMentions: { users: [opener.id], roles: [], parse: [] },
+      });
+    } else {
+      throw err;
+    }
+  }
 
   await sendLog(
     guild,
