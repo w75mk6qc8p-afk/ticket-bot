@@ -12,6 +12,7 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  StringSelectMenuBuilder,
   EmbedBuilder,
   AttachmentBuilder,
 } = require('discord.js');
@@ -70,13 +71,13 @@ function getBannerAttachment() {
   });
 }
 
-function buildEmbed(title, description) {
-  const embed = new EmbedBuilder()
-    .setTitle(title)
-    .setDescription(description)
-    .setColor(BLUE);
+function buildEmbed(title, description, includeBanner = true) {
+  const embed = new EmbedBuilder().setColor(BLUE);
 
-  if (fs.existsSync(BANNER_FILE)) {
+  if (title) embed.setTitle(title);
+  if (description) embed.setDescription(description);
+
+  if (includeBanner && fs.existsSync(BANNER_FILE)) {
     embed.setImage('attachment://banner.jpg');
   }
 
@@ -90,7 +91,7 @@ function isUpperStaff(member) {
     return true;
   }
 
-  return STAFF_ROLE_ID && member.roles.cache.has(STAFF_ROLE_ID);
+  return Boolean(STAFF_ROLE_ID && member.roles.cache.has(STAFF_ROLE_ID));
 }
 
 function canClaimType(member, type) {
@@ -127,8 +128,7 @@ function getStaffRoles(type) {
 
 async function getOrCreateCategory(guild, name, type) {
   let category = guild.channels.cache.find(
-    ch => ch.type === ChannelType.GuildCategory &&
-      ch.name === name
+    ch => ch.type === ChannelType.GuildCategory && ch.name === name
   );
 
   if (category) return category;
@@ -167,14 +167,40 @@ async function getOrCreateCategory(guild, name, type) {
   });
 }
 
+function buildTicketMenuRow() {
+  return new ActionRowBuilder().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId('ticket_select_menu')
+      .setPlaceholder('اختر نوع التذكرة من القائمة...')
+      .addOptions([
+        {
+          label: 'الدعم الفني',
+          description: 'فتح تذكرة دعم فني',
+          value: 'ticket_support',
+          emoji: EMOJI_SUPPORT,
+        },
+        {
+          label: 'طلب رقابي',
+          description: 'فتح تذكرة طلب رقابي',
+          value: 'ticket_censorship',
+          emoji: EMOJI_CENSORSHIP,
+        },
+        {
+          label: 'طلب شراكة أو إعلان',
+          description: 'فتح تذكرة شراكة أو إعلان',
+          value: 'ticket_partnership',
+          emoji: EMOJI_PARTNERSHIP,
+        },
+      ])
+  );
+}
+
 // أوامر البوت
 const commands = [
   new SlashCommandBuilder()
     .setName('stup')
     .setDescription('إرسال لوحة تذاكر 7RT CITY')
-    .setDefaultMemberPermissions(
-      PermissionFlagsBits.ManageGuild
-    ),
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
   new SlashCommandBuilder()
     .setName('points')
@@ -215,23 +241,12 @@ client.on('interactionCreate', async interaction => {
       if (interaction.commandName === 'stup') {
         const attachment = getBannerAttachment();
 
-        const embed = buildEmbed(
-          '7RT CITY',
-          '**أفضل سيرفر عربي • Kings of RP**\n\n' +
-          'اضغط خيارات التذكرة واختر نوع التذكرة من القائمة.'
-        );
-
-        const row = new ActionRowBuilder().addComponents(
-          new ButtonBuilder()
-            .setCustomId('open_menu')
-            .setLabel('خيارات التذكرة')
-            .setEmoji('📁')
-            .setStyle(ButtonStyle.Secondary)
-        );
+        // البنر فقط بدون عنوان أو نص فوقه
+        const embed = buildEmbed(null, null, true);
 
         await interaction.reply({
           embeds: [embed],
-          components: [row],
+          components: [buildTicketMenuRow()],
           files: attachment ? [attachment] : [],
         });
 
@@ -253,177 +268,144 @@ client.on('interactionCreate', async interaction => {
       return;
     }
 
-    if (!interaction.isButton()) return;
+    // اختيار نوع التذكرة من المنيو
+    if (interaction.isStringSelectMenu()) {
+      if (interaction.customId === 'ticket_select_menu') {
+        const selected = interaction.values[0];
+        const guild = interaction.guild;
+        const opener = interaction.user;
 
-    // منيو أنواع التذاكر
-    if (interaction.customId === 'open_menu') {
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId('ticket_support')
-          .setLabel('الدعم الفني')
-          .setEmoji(EMOJI_SUPPORT)
-          .setStyle(ButtonStyle.Primary),
+        let type = 'support';
+        let categoryName = 'Support Ticket 📋';
+        let title = 'الدعم الفني';
+        let prefix = 'support';
+        let mentionText = `${opener} <@&${SUPPORT_ROLE_ID}>`;
+        let pingRoles = [SUPPORT_ROLE_ID];
 
-        new ButtonBuilder()
-          .setCustomId('ticket_censorship')
-          .setLabel('طلب رقابي')
-          .setEmoji(EMOJI_CENSORSHIP)
-          .setStyle(ButtonStyle.Secondary),
+        if (selected === 'ticket_censorship') {
+          type = 'censorship';
+          categoryName = 'Censorship Ticket';
+          title = 'طلب رقابي';
+          prefix = 'censorship';
 
-        new ButtonBuilder()
-          .setCustomId('ticket_partnership')
-          .setLabel('طلب شراكة أو إعلان')
-          .setEmoji(EMOJI_PARTNERSHIP)
-          .setStyle(ButtonStyle.Success)
-      );
+          mentionText = `${opener} <@&${CENSORSHIP_ROLE_ID}>`;
+          pingRoles = [CENSORSHIP_ROLE_ID];
+        }
 
-      await interaction.reply({
-        content: 'اختر نوع التذكرة:',
-        components: [row],
-        ephemeral: true,
-      });
+        if (selected === 'ticket_partnership') {
+          type = 'partnership';
+          categoryName = 'Partnership Ticket';
+          title = 'طلب شراكة أو إعلان';
+          prefix = 'partner';
 
-      return;
-    }
+          mentionText = `${opener} @here`;
+          pingRoles = [];
+        }
 
-    // فتح تذكرة جديدة
-    if (
-      interaction.customId === 'ticket_support' ||
-      interaction.customId === 'ticket_censorship' ||
-      interaction.customId === 'ticket_partnership'
-    ) {
-      const guild = interaction.guild;
-      const opener = interaction.user;
+        const category = await getOrCreateCategory(
+          guild,
+          categoryName,
+          type
+        );
 
-      let type = 'support';
-      let categoryName = 'Support Ticket 📋';
-      let title = 'الدعم الفني';
-      let prefix = 'support';
-      let mentionText = `${opener} <@&${SUPPORT_ROLE_ID}>`;
-      let pingRoles = [SUPPORT_ROLE_ID];
+        const overwrites = [
+          {
+            id: guild.roles.everyone.id,
+            deny: [PermissionFlagsBits.ViewChannel],
+          },
+          {
+            id: opener.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+              PermissionFlagsBits.AttachFiles,
+            ],
+          },
+          {
+            id: client.user.id,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+              PermissionFlagsBits.ManageChannels,
+            ],
+          },
+        ];
 
-      if (interaction.customId === 'ticket_censorship') {
-        type = 'censorship';
-        categoryName = 'Censorship Ticket';
-        title = 'طلب رقابي';
-        prefix = 'censorship';
+        for (const roleId of getStaffRoles(type)) {
+          overwrites.push({
+            id: roleId,
+            allow: [
+              PermissionFlagsBits.ViewChannel,
+              PermissionFlagsBits.SendMessages,
+              PermissionFlagsBits.ReadMessageHistory,
+            ],
+          });
+        }
 
-        mentionText = `${opener} <@&${CENSORSHIP_ROLE_ID}>`;
-        pingRoles = [CENSORSHIP_ROLE_ID];
-      }
+        const channel = await guild.channels.create({
+          name: `${prefix}-${opener.username}`
+            .toLowerCase()
+            .replace(/[^a-z0-9-_]/g, '')
+            .slice(0, 90),
+          type: ChannelType.GuildText,
+          parent: category.id,
+          permissionOverwrites: overwrites,
+        });
 
-      if (interaction.customId === 'ticket_partnership') {
-        type = 'partnership';
-        categoryName = 'Partnership Ticket';
-        title = 'طلب شراكة أو إعلان';
-        prefix = 'partner';
+        ticketMeta.set(channel.id, {
+          openerId: opener.id,
+          type,
+          claimedBy: null,
+        });
 
-        mentionText = `${opener} @here`;
-        pingRoles = [];
-      }
+        const attachment = getBannerAttachment();
 
-      const category = await getOrCreateCategory(
-        guild,
-        categoryName,
-        type
-      );
+        const embed = buildEmbed(
+          `7RT CITY | ${title}`,
+          `**تم فتح التذكرة بواسطة ${opener}**\n\n` +
+          'انتظر استلام الإدارة المختصة.\n\n' +
+          'يرجى شرح طلبك بشكل واضح.',
+          true
+        );
 
-      const overwrites = [
-        {
-          id: guild.roles.everyone.id,
-          deny: [PermissionFlagsBits.ViewChannel],
-        },
-        {
-          id: opener.id,
-          allow: [
-            PermissionFlagsBits.ViewChannel,
-            PermissionFlagsBits.SendMessages,
-            PermissionFlagsBits.ReadMessageHistory,
-            PermissionFlagsBits.AttachFiles,
-          ],
-        },
-        {
-          id: client.user.id,
-          allow: [
-            PermissionFlagsBits.ViewChannel,
-            PermissionFlagsBits.SendMessages,
-            PermissionFlagsBits.ReadMessageHistory,
-            PermissionFlagsBits.ManageChannels,
-          ],
-        },
-      ];
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId('claim_ticket')
+            .setLabel('استلام')
+            .setEmoji(EMOJI_CLAIM)
+            .setStyle(ButtonStyle.Success),
 
-      for (const roleId of getStaffRoles(type)) {
-        overwrites.push({
-          id: roleId,
-          allow: [
-            PermissionFlagsBits.ViewChannel,
-            PermissionFlagsBits.SendMessages,
-            PermissionFlagsBits.ReadMessageHistory,
-          ],
+          new ButtonBuilder()
+            .setCustomId('close_ticket')
+            .setLabel('إغلاق التذكرة')
+            .setEmoji('🔒')
+            .setStyle(ButtonStyle.Danger)
+        );
+
+        await channel.send({
+          content: mentionText,
+          embeds: [embed],
+          components: [row],
+          files: attachment ? [attachment] : [],
+          allowedMentions: {
+            parse: type === 'partnership' ? ['here'] : [],
+            users: [opener.id],
+            roles: pingRoles,
+          },
+        });
+
+        await interaction.reply({
+          content: `تم فتح تذكرتك بنجاح: ${channel}`,
+          ephemeral: true,
         });
       }
 
-      const channel = await guild.channels.create({
-        name: `${prefix}-${opener.username}`
-          .toLowerCase()
-          .replace(/[^a-z0-9-_]/g, '')
-          .slice(0, 90),
-
-        type: ChannelType.GuildText,
-        parent: category.id,
-        permissionOverwrites: overwrites,
-      });
-
-      ticketMeta.set(channel.id, {
-        openerId: opener.id,
-        type,
-        claimedBy: null,
-      });
-
-      const attachment = getBannerAttachment();
-
-      const embed = buildEmbed(
-        `7RT CITY | ${title}`,
-        `**تم فتح التذكرة بواسطة ${opener}**\n\n` +
-        'انتظر استلام الإدارة المختصة.\n\n' +
-        'يرجى شرح طلبك بشكل واضح.'
-      );
-
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-          .setCustomId('claim_ticket')
-          .setLabel('استلام')
-          .setEmoji(EMOJI_CLAIM)
-          .setStyle(ButtonStyle.Success),
-
-        new ButtonBuilder()
-          .setCustomId('close_ticket')
-          .setLabel('إغلاق التذكرة')
-          .setEmoji('🔒')
-          .setStyle(ButtonStyle.Danger)
-      );
-
-      await channel.send({
-        content: mentionText,
-        embeds: [embed],
-        components: [row],
-        files: attachment ? [attachment] : [],
-
-        allowedMentions: {
-          parse: type === 'partnership' ? ['here'] : [],
-          users: [opener.id],
-          roles: pingRoles,
-        },
-      });
-
-      await interaction.reply({
-        content: `تم فتح تذكرتك بنجاح: ${channel}`,
-        ephemeral: true,
-      });
-
       return;
     }
+
+    if (!interaction.isButton()) return;
 
     // استلام التذكرة
     if (interaction.customId === 'claim_ticket') {
@@ -482,10 +464,7 @@ client.on('interactionCreate', async interaction => {
 
       // إضافة نقطة للإداري
       const points = loadPoints();
-
-      points[interaction.user.id] =
-        (points[interaction.user.id] || 0) + 1;
-
+      points[interaction.user.id] = (points[interaction.user.id] || 0) + 1;
       savePoints(points);
 
       await interaction.reply({
@@ -536,7 +515,6 @@ client.on('interactionCreate', async interaction => {
 
       return;
     }
-
   } catch (error) {
     console.error('Interaction error:', error);
 
