@@ -24,8 +24,9 @@ const {
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID || ''; // اختياري: لتحديث الأوامر فوراً في سيرفر محدد
+const GUILD_ID = process.env.GUILD_ID || '';
 const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID || '';
+const BANNER_URL = process.env.BANNER_URL || '';
 
 const SUPPORT_ROLE_ID = '1578785303471198359';
 const CENSORSHIP_ROLE_ID = '1576023829803696201';
@@ -37,7 +38,13 @@ const EMOJI_CLAIM = '<:7rt_56:1584690043484770476>';
 
 const LIGHT_BLUE = 0x65C7FF;
 
-const BANNER_FILE = path.join(__dirname, 'banner.jpg');
+const BANNER_FILES = [
+  'banner.jpg',
+  'banner.jpeg',
+  'banner.png',
+  'banner.webp',
+].map(name => path.join(__dirname, name));
+
 const POINTS_FILE = path.join(__dirname, 'points.json');
 const TICKETS_FILE = path.join(__dirname, 'tickets.json');
 
@@ -101,18 +108,25 @@ function saveTickets(data) {
   writeJson(TICKETS_FILE, data);
 }
 
-function bannerFile() {
-  return fs.existsSync(BANNER_FILE)
-    ? new AttachmentBuilder(BANNER_FILE, { name: 'banner.jpg' })
-    : null;
+function findBannerPath() {
+  return BANNER_FILES.find(file => fs.existsSync(file)) || null;
 }
 
-function bannerEmbed(title = null, description = null, color = LIGHT_BLUE) {
+function bannerFile() {
+  const filePath = findBannerPath();
+  if (!filePath) return null;
+  return new AttachmentBuilder(filePath, { name: path.basename(filePath) });
+}
+
+function bannerEmbed(title = null, description = null, color = LIGHT_BLUE, attachmentName = null) {
   const embed = new EmbedBuilder().setColor(color);
   if (title) embed.setTitle(title);
   if (description) embed.setDescription(description);
-  if (fs.existsSync(BANNER_FILE)) {
-    embed.setImage('attachment://banner.jpg');
+
+  if (attachmentName) {
+    embed.setImage(`attachment://${attachmentName}`);
+  } else if (BANNER_URL) {
+    embed.setImage(BANNER_URL);
   }
   return embed;
 }
@@ -372,18 +386,19 @@ async function openTicket(interaction, type) {
   allTickets[channel.id] = meta;
   saveTickets(allTickets);
 
-  const files = bannerFile();
+  const file = bannerFile();
+  const embed = bannerEmbed(
+    config.title,
+    `تم فتح التذكرة بواسطة ${opener}.\nاضغط **استلام** إذا كنت من الإدارة المختصة، أو **إغلاق التذكرة** لإنهاء الطلب.`,
+    LIGHT_BLUE,
+    file ? file.name : null
+  );
 
   await channel.send({
     content: `${opener} ${config.mention}`,
-    embeds: [
-      bannerEmbed(
-        config.title,
-        `تم فتح التذكرة بواسطة ${opener}.\nاضغط **استلام** إذا كنت من الإدارة المختصة، أو **إغلاق التذكرة** لإنهاء الطلب.`
-      ),
-    ],
+    embeds: [embed],
     components: [ticketButtons()],
-    files: files ? [files] : [],
+    files: file ? [file] : [],
     allowedMentions: {
       users: [opener.id],
       roles: config.role ? [config.role] : [],
@@ -437,13 +452,13 @@ client.on('interactionCreate', async interaction => {
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'stup') {
         await interaction.deferReply();
-        const files = bannerFile();
+        const file = bannerFile();
+        const embed = bannerEmbed('\u200b', null, LIGHT_BLUE, file ? file.name : null);
 
         return interaction.editReply({
-          content: files ? undefined : 'ملف banner.jpg غير موجود.',
-          embeds: files ? [bannerEmbed('\u200b', null, LIGHT_BLUE)] : [],
+          embeds: [embed],
           components: [ticketTypeMenu()],
-          files: files ? [files] : [],
+          files: file ? [file] : [],
         });
       }
 
